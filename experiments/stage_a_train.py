@@ -56,8 +56,10 @@ def build_streams(root, files, max_docs, cache_dir, seed, val_fraction, block_si
     if train_path.exists() and val_path.exists():
         print(f"using cached streams {train_path} / {val_path}")
     else:
+        # Full-corpus roots keep parquet under data/; sample roots (10BT,
+        # 100BT, 350BT) hold parquet files directly.
         data_root = Path(root)
-        if not (data_root / "data").is_dir():
+        if (data_root / "data").is_dir():
             data_root = data_root / "data"
         paths = sorted(p for p in data_root.rglob("*.parquet"))[:files]
         if not paths:

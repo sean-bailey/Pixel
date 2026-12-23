@@ -794,6 +794,43 @@ that is measured in Phase 7, not assumed here.
 - **Suite after reboot:** 144 passed, 1 skipped on Spark; NAS remounted
   (`/mnt/nas18`, credentials file intact).
 
+### 9.2 Stage A record (executed 2026-12-23, DGX Spark)
+
+**Config (both runs):** 8B GOAL config (hidden 4096, layers 32, heads 32,
+kv_heads 8, intermediate 14336 = **6,984,848,128 params**), bf16, 8-bit
+AdamW (bitsandbytes 0.51.0), lr 3e-4, wd 0.01, cosine + linear warmup,
+gradient checkpointing, block 1024, batch 1 × grad_accum 8 (effective 8192
+bytes/step... 8 windows of 1024 pixels = 24,576 bytes per optimizer step).
+
+**Data (recorded subset):** FineWeb-Edu 10BT sample
+(`/mnt/nas18/model_build/datasets/fineweb-edu/sample/10BT`, first 8 of 14
+parquet files, first 200,000 non-empty docs), deduplicated, 0.1% val split,
+packed to byte streams cached on Spark NVMe (`~/pixel-data/`).
+
+**Debug run — 100 steps (loss gate: PASS).** `~/pixel-runs/stage-a-debug`,
+warmup 10, eval every 50:
+
+| step | train loss | grad norm |
+|---|---|---|
+| 10 | 8.06 (random init, warmup) | 15.1 |
+| 20 | 6.09 | 13.7 |
+| 30 | **3.57** — below the 5.0 gate 70 steps early | 3.7 |
+| 50 | 3.13 (eval 3.069) | 1.2 |
+| 100 | 3.04 (eval 3.014) | 0.5 |
+
+- Loss starts above ln(256)≈5.55 (random logits) and is under 5.0 by step
+  ~25, well inside the ~100-step requirement.
+- Wall clock: 100 steps in 21.2 min (11.2 s/step incl. 2 evals + save);
+  steady-state ≈ 9.7 s/step; throughput ≈ 0.002 Mbytes/s of corpus bytes
+  (24.6 KB per optimizer step — the pixel model scores 3 bytes/position).
+- Checkpoint: 14 GB safetensors, written in 105 s to NVMe.
+
+**Pretrain run — 2,000 steps (in progress).** Same subset/config, warmup
+100, eval every 250, save every 500 (limit 3), output
+`~/pixel-runs/stage-a-pretrain`. Estimated ~6.5 h wall clock. Results will
+be appended here on completion, followed by Stage C (UltraChat SFT,
+`experiments/stage_c_sft.py`, assistant-only scoring, lr 1e-4).
+
 ---
 
 ## 10. Phase 7 — Validation & parity (test-first)

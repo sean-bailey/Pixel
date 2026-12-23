@@ -825,11 +825,35 @@ warmup 10, eval every 50:
   (24.6 KB per optimizer step — the pixel model scores 3 bytes/position).
 - Checkpoint: 14 GB safetensors, written in 105 s to NVMe.
 
-**Pretrain run — 2,000 steps (in progress).** Same subset/config, warmup
-100, eval every 250, save every 500 (limit 3), output
-`~/pixel-runs/stage-a-pretrain`. Estimated ~6.5 h wall clock. Results will
-be appended here on completion, followed by Stage C (UltraChat SFT,
-`experiments/stage_c_sft.py`, assistant-only scoring, lr 1e-4).
+**Pretrain run — 2,000 steps (COMPLETE, 2026-12-23).** Same subset/config,
+warmup 100, eval every 250, save every 500 (limit 3), output
+`~/pixel-runs/stage-a-pretrain`.
+
+- **Wall clock: 5 h 50 m 48 s** (350.8 min) for 2,000 optimizer steps —
+  9.86 s/step average including 8 evals (~77 s each) and 4 checkpoint
+  saves (~110–131 s each). Effective batch: 8 windows × 1024 pixels =
+  24,576 bytes/step; corpus consumed ≈ 49.2 MB ≈ **2,335 bytes/s**.
+- **Loss (train, logged every 10 steps):** 4.814 (step 10) → 3.128 (70) →
+  2.518 (250) → 2.176 mean → 1.792 (1990). Monotone-ish descent, no
+  instability; grad norms stayed in the 0.5–2 range after warmup.
+- **Eval loss (held-out val stream):** 2.571 / 2.268 / 2.199 / 2.082 /
+  1.948 / 1.871 / 1.811 / **1.806** at steps 250→2000 — still improving
+  at the end (0.052 epochs of the packed subset; no overfitting).
+- **Memory:** the run completed without the watchdog (10 GiB floor)
+  ever firing; the instrumented peak for this config is the scale-check
+  39.4 GiB (block 512); block-1024 activations under gradient
+  checkpointing keep the run in the same ~40 GiB class on 118 GiB
+  available.
+- Checkpoints: `checkpoint-{500,1000,1500,2000}` + final
+  `save_model` (14 GB safetensors, bf16) in the output dir on NVMe.
+
+**Stage C — UltraChat SFT (in progress).** `experiments/stage_c_sft.py`:
+8,000 conversations from the NAS UltraChat-200k shards rendered in the
+model's chat format, **assistant bytes only scored** (prompt bytes get
+label -100), tail truncation at 1024 pixels, lr 1e-4, warmup 20, 500
+steps, batch 1 × grad_accum 8, 8-bit AdamW, bf16. A 3-step smoke run
+passed first (loss 1.789, checkpoint round trip OK). Output
+`~/pixel-runs/stage-c-sft`; results appended here on completion.
 
 ---
 

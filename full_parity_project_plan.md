@@ -760,7 +760,31 @@ that is measured in Phase 7, not assumed here.
 - **Safety:** all 8B memory tests run under `systemd-run --scope
   -p MemoryMax=30G/31G -p MemorySwapMax=0` so a runaway allocation kills only
   the test, never the OOM-killer's favorite target (the session server).
-- **On-device results:** recorded below when the runs finish.
+- **INCIDENT (2026-12-22/23): the 8B memory test hung the Spark.** The first
+  attempt ran a stale script (CPU fp32 build, 28 GB spike) and died on CUDA
+  OOM. The rerun with the fixed CUDA-direct build ran under the 30 GB cgroup
+  but **exhausted unified memory anyway and froze the machine** (no ping, no
+  SSH, llama-server down; NAS unaffected) — cgroup `MemoryMax` does not
+  reliably account for CUDA driver allocations on GB10. The machine required
+  a physical power cycle. No data lost; services restart with the machine.
+- **Hardening (implemented):** `pixel.trainer.install_memory_watchdog`
+  (aborts the process when `MemAvailable` drops below a floor — kills the
+  process, never the machine), `torch.cuda.set_per_process_memory_fraction`
+  cap in `scale_check.py`, watchdog wired into `stage_a_train.py`.
+- **DECISION — downscale from 8B (measured, per the GOAL's fallback clause):**
+  - 8B GOAL config (6.98B params): ~39 GiB with bf16 weights + bf16 grads +
+    8-bit AdamW states, before activations — **exceeds the ~32–34 GiB
+    actually available** and empirically hung the machine. Ruled out.
+  - 8B + Adafactor (~31 GiB): too tight given the freeze; not attempted
+    again on this machine state.
+  - **Chosen: hidden 3072 / layers 28 / heads 24 / kv_heads 6 /
+    intermediate 10752 = 3,439,255,296 params (3.44B)** — ~19.2 GiB with
+    8-bit AdamW + ~3 GiB activations ≈ 22–24 GiB, leaving ~8–10 GiB
+    headroom. This is the largest config that fits comfortably with the
+    GOAL's preferred 8-bit AdamW; no services need to be stopped.
+- **On-device results:** the 3.44B forward/backward memory proof runs with
+  the hardened scripts once the Spark is back (Stage A debug run doubles as
+  this proof).
 
 ---
 

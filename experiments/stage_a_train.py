@@ -93,18 +93,28 @@ def main():
     parser.add_argument("--learning_rate", type=float, default=3e-4)
     parser.add_argument("--warmup_steps", type=int, default=100)
     parser.add_argument("--weight_decay", type=float, default=0.01)
-    parser.add_argument("--hidden_size", type=int, default=4096)
-    parser.add_argument("--layers", type=int, default=32)
-    parser.add_argument("--heads", type=int, default=32)
-    parser.add_argument("--kv_heads", type=int, default=8)
-    parser.add_argument("--intermediate_size", type=int, default=14336)
+    # Downscaled from the 8B GOAL target (4096/32/32/8/14336 = 6.98B params,
+    # ~39 GiB with 8-bit AdamW) which exceeded the ~32-34 GiB actually
+    # available on the Spark and hung the machine (plan §9.1). This config is
+    # 3.44B params, ~19 GiB + activations — the largest that fits comfortably
+    # with the GOAL's preferred 8-bit AdamW. Decision recorded in §9.1.
+    parser.add_argument("--hidden_size", type=int, default=3072)
+    parser.add_argument("--layers", type=int, default=28)
+    parser.add_argument("--heads", type=int, default=24)
+    parser.add_argument("--kv_heads", type=int, default=6)
+    parser.add_argument("--intermediate_size", type=int, default=10752)
     parser.add_argument("--optimizer", default="adamw_bnb_8bit",
                         choices=["adamw_bnb_8bit", "adafactor"])
     parser.add_argument("--eval_steps", type=int, default=100)
     parser.add_argument("--save_steps", type=int, default=500)
     parser.add_argument("--resume", default=None)
     parser.add_argument("--cpu", action="store_true")
+    parser.add_argument("--mem_floor_gib", type=float, default=4.0,
+                        help="abort if system available memory drops below this")
     args = parser.parse_args()
+
+    from pixel.trainer import install_memory_watchdog
+    install_memory_watchdog(floor_gib=args.mem_floor_gib)
 
     set_seed(args.seed)
     register_auto_classes()

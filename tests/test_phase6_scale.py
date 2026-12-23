@@ -30,6 +30,15 @@ def test_eight_b_config_param_count_in_range():
     )
 
 
+def test_downscale_config_param_count():
+    """The Stage A config chosen after the 8B memory incident (plan §9.1):
+    3.44B params fits the Spark's ~32-34 GiB available with 8-bit AdamW."""
+    config = PixelConfig(hidden_size=3072, num_hidden_layers=28,
+                         num_attention_heads=24, num_key_value_heads=6,
+                         intermediate_size=10752)
+    assert PixelConfig.param_count(config) == 3_439_255_296
+
+
 def test_param_count_helper_matches_instantiation():
     """The arithmetic helper must equal the real parameter count."""
     config = PixelConfig(hidden_size=64, num_hidden_layers=2,

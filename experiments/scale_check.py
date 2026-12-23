@@ -25,10 +25,24 @@ def main():
                         action="store_false")
     parser.add_argument("--optimizer", default="adamw_bnb_8bit",
                         choices=["adamw_bnb_8bit", "adafactor", "adamw"])
+    parser.add_argument("--mem_floor_gib", type=float, default=4.0,
+                        help="abort if system available memory drops below this")
+    parser.add_argument("--cuda_frac", type=float, default=0.22,
+                        help="cap CUDA allocator at this fraction of total memory "
+                             "(0 disables; 0.22 of 128 GB ~ 28 GiB)")
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
         raise SystemExit("CUDA required (run on the DGX Spark)")
+
+    # Defence in depth: a previous 8B run exhausted unified memory and hung
+    # the machine (cgroup MemoryMax does not reliably account for CUDA driver
+    # allocations). Cap the allocator AND watch system memory; abort the
+    # process — never the machine.
+    from pixel.trainer import install_memory_watchdog
+    install_memory_watchdog(floor_gib=args.mem_floor_gib)
+    if args.cuda_frac > 0:
+        torch.cuda.set_per_process_memory_fraction(args.cuda_frac)
     config = PixelConfig(hidden_size=4096, num_hidden_layers=32,
                          num_attention_heads=32, num_key_value_heads=8,
                          intermediate_size=14336,

@@ -1,9 +1,50 @@
+import os
+import threading
+import time
+
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, Trainer, TrainingArguments
 
 from .configuration_pixel import PixelConfig
 from .data import PixelDataCollator
 from .modeling_pixel import PixelForCausalLM
+
+
+def install_memory_watchdog(floor_gib=4.0, interval=5.0):
+    """Abort this process if system available memory drops below ``floor_gib``.
+
+    Unified-memory machines (DGX Spark GB10) can hang hard when CUDA driver
+    allocations exhaust the whole system — cgroup ``MemoryMax`` limits do not
+    reliably account for driver-side allocations. This watchdog is the last
+    line of defence: it kills the training process (never the machine) before
+    available memory runs out. Linux-only (reads /proc/meminfo); a no-op
+    elsewhere.
+    """
+    if not os.path.exists("/proc/meminfo"):
+        return None
+
+    def check():
+        while True:
+            time.sleep(interval)
+            try:
+                with open("/proc/meminfo") as stream:
+                    for line in stream:
+                        if line.startswith("MemAvailable:"):
+                            available_gib = int(line.split()[1]) / 1048576
+                            break
+                    else:
+                        continue
+            except OSError:
+                return
+            if available_gib < floor_gib:
+                print(f"\nMEMORY WATCHDOG: available {available_gib:.1f} GiB < "
+                      f"{floor_gib:.1f} GiB floor; aborting to protect the machine",
+                      flush=True)
+                os._exit(70)
+
+    thread = threading.Thread(target=check, daemon=True)
+    thread.start()
+    return thread
 
 
 class PixelTrainer(Trainer):

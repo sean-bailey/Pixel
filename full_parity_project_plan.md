@@ -264,6 +264,25 @@ Consequences for the training plan:
 Storage used on the 18TB share so far: ~5.3 TB (4.1 TB full + ~1.2 TB samples + 1.5 GB
 UltraChat). Plenty of headroom for the COYO subsample and for checkpoints.
 
+**Update (2026-12-23) — datasets added for the scale-parity project (GOAL Stage 2).**
+The parity project needs no *new* training corpus (all arms share the recorded
+FineWeb-Edu subset by design), but two gaps were filled via
+`experiments/fetch_extra_datasets.py` (run on Spark, NAS-mounted):
+
+- `model_build/datasets/c4/en-validation/` — C4 `en` validation split
+  (allenai/c4, 364,608 rows) as parquet. Purpose: **cross-distribution
+  held-out evaluation** — every Stage-1 metric is on the FineWeb-Edu val
+  stream (same distribution as training); C4 val gives an independent
+  check for the parity verdict.
+- `model_build/datasets/tulu-3-sft-mixture/` — plan Tier 1, previously
+  substituted by UltraChat; fetched for future SFT robustness.
+
+Deliberately NOT fetched (optional, needs a decision): COYO-700M (HF repo
+is 135 GB of *metadata* — captions + image URLs; the images themselves
+would be a separate multi-TB URL-fetch job) and any code corpus (The Stack
+v2 etc., 150 GB+) — only relevant if Stage B multimodal or code capability
+is added to the plan.
+
 ---
 
 ## 3. Phase 0 — Baseline & ground truth (test-first)

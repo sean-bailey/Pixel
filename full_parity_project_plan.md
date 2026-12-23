@@ -771,20 +771,28 @@ that is measured in Phase 7, not assumed here.
   (aborts the process when `MemAvailable` drops below a floor — kills the
   process, never the machine), `torch.cuda.set_per_process_memory_fraction`
   cap in `scale_check.py`, watchdog wired into `stage_a_train.py`.
-- **DECISION — downscale from 8B (measured, per the GOAL's fallback clause):**
-  - 8B GOAL config (6.98B params): ~39 GiB with bf16 weights + bf16 grads +
-    8-bit AdamW states, before activations — **exceeds the ~32–34 GiB
-    actually available** and empirically hung the machine. Ruled out.
-  - 8B + Adafactor (~31 GiB): too tight given the freeze; not attempted
-    again on this machine state.
-  - **Chosen: hidden 3072 / layers 28 / heads 24 / kv_heads 6 /
-    intermediate 10752 = 3,439,255,296 params (3.44B)** — ~19.2 GiB with
-    8-bit AdamW + ~3 GiB activations ≈ 22–24 GiB, leaving ~8–10 GiB
-    headroom. This is the largest config that fits comfortably with the
-    GOAL's preferred 8-bit AdamW; no services need to be stopped.
-- **On-device results:** the 3.44B forward/backward memory proof runs with
-  the hardened scripts once the Spark is back (Stage A debug run doubles as
-  this proof).
+- **First decision (superseded): downscale to 3.44B.** With only ~32–34 GiB
+  available (services + driver reservation), the 8B config's ~39 GiB
+  footprint did not fit; hidden 3072 / layers 28 / heads 24 / kv_heads 6 /
+  intermediate 10752 = 3,439,255,296 params was chosen as the fallback
+  (pinned in `tests/test_phase6_scale.py`).
+- **REVERSAL — 8B fits on the cleared machine (measured 2026-12-23).** The
+  user power-cycled and cleared the Spark: **118 GiB available**. The
+  hardened `scale_check.py` (watchdog + `set_per_process_memory_fraction`)
+  ran the 8B GOAL config with bitsandbytes **AdamW8bit** + gradient
+  checkpointing, batch 1, block 512, 3 steps:
+  - peak **39.4 GiB** (steady 26.3 GiB) — 3x headroom;
+  - **1.06 s/step** after warmup (first step 2.36 s);
+  - loss 6.36 → 6.09 over 3 steps at random init (bf16).
+  - A bug found on the way: `scale_check.py`'s optimizer chain silently
+    overwrote the bnb optimizer with torch AdamW (bf16 states = 28 GiB →
+    hit the allocation cap); fixed and re-verified.
+- **FINAL DECISION: Stage A trains the 8B GOAL config** (hidden 4096,
+  layers 32, heads 32, kv_heads 8, intermediate 14336 = 6,984,848,128
+  params) with 8-bit AdamW, bf16, gradient checkpointing. The 3.44B config
+  remains the documented fallback if memory pressure returns.
+- **Suite after reboot:** 144 passed, 1 skipped on Spark; NAS remounted
+  (`/mnt/nas18`, credentials file intact).
 
 ---
 

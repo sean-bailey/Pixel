@@ -69,8 +69,10 @@ def main():
             print("optimizer: bitsandbytes AdamW8bit")
         except Exception as exc:  # pragma: no cover
             print(f"bitsandbytes unavailable ({exc}); falling back to fused AdamW")
-            args.optimizer = "adamw"
-    if args.optimizer == "adafactor":
+            optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4,
+                                          betas=(0.9, 0.95), weight_decay=0.01,
+                                          fused=True)
+    elif args.optimizer == "adafactor":
         optimizer = torch.optim.Adafactor(model.parameters(), lr=3e-4)
     else:
         optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4,

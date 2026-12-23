@@ -31,8 +31,10 @@ def test_eight_b_config_param_count_in_range():
 
 
 def test_downscale_config_param_count():
-    """The Stage A config chosen after the 8B memory incident (plan §9.1):
-    3.44B params fits the Spark's ~32-34 GiB available with 8-bit AdamW."""
+    """The tested fallback config from the 8B memory incident (plan §9.1):
+    3.44B params. The 8B GOAL config was later proven to fit the cleared
+    Spark (39.4 GiB peak, 8-bit AdamW) and is the Stage A choice; this
+    fallback stays pinned in case memory pressure returns."""
     config = PixelConfig(hidden_size=3072, num_hidden_layers=28,
                          num_attention_heads=24, num_key_value_heads=6,
                          intermediate_size=10752)

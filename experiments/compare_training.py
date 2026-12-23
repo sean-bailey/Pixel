@@ -236,8 +236,12 @@ def main():
         sampler = torch.Generator().manual_seed(seed)
         batches = torch.randint(len(train), (args.steps, args.batch_size), generator=sampler)
         for mode in MODES:
+            import time as _time
+            start = _time.perf_counter()
             result = run(mode, seed, datasets[mode], batches, tokenizer, widths[mode])
-            print(mode, seed, result["parameters"], result["history"][-1], flush=True)
+            result["seconds"] = _time.perf_counter() - start
+            print(mode, seed, result["parameters"], result["history"][-1],
+                  f"{result['seconds']:.1f}s", flush=True)
             results["runs"].append(result)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "conditional_rgb_comparison.json").write_text(

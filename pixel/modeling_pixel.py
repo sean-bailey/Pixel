@@ -450,7 +450,12 @@ class PixelForCausalLM(PixelPreTrainedModel):
                                     self.config.rope_theta, x.device, x.dtype)
         for block in self.blocks:
             if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
-                x = self._gradient_checkpointing_func(block.__call__, x, cos, sin)
+                # transformers >= 5 only installs _gradient_checkpointing_func
+                # via gradient_checkpointing_enable(); fall back to torch's.
+                fn = getattr(self, "_gradient_checkpointing_func", None)
+                if fn is None:
+                    from torch.utils.checkpoint import checkpoint as fn
+                x = fn(block.__call__, x, cos, sin)
             else:
                 x = block(x, cos, sin)
         return self.norm(x)

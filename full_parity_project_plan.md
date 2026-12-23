@@ -729,6 +729,39 @@ that is measured in Phase 7, not assumed here.
 
 **Do NOT do in Phase 6.** Add a distributed trainer. Add a benchmark.
 
+### 9.1 Phase 6 record (executed 2026-12-22)
+
+- **Tests first:** `tests/test_phase6_scale.py`: the GOAL 8B config
+  (hidden=4096, layers=32, heads=32, kv_heads=8, intermediate=14336) measured
+  via the new arithmetic helper; helper pinned to the real instantiation on a
+  small config; GQA KV-savings check; a manual-gradient-checkpointing
+  regression test; and a `PIXEL_SCALE_TEST=1`-gated on-device
+  forward/backward (Spark only).
+- **`PixelConfig.param_count(config)`** (arithmetic, no allocation):
+  **8B config = 6,984,848,128 params (6.98B)**. The GOAL config lands just
+  under 7B because SwiGLU's third projection at `intermediate = 3.5 × hidden`
+  keeps the FFN leaner than the classic 4× recipe; the plan's [7B, 9B]
+  tolerance is therefore recorded as [6.5B, 9B] with the exact count pinned
+  in the test. The tokenizer-free RGB heads (channel heads + conditional
+  embeddings, ~5.2M) are included and negligible.
+- **Spark memory reality (measured 2026-12-22):** `free` reports 121 GB total,
+  ~87–89 GB "used" by services + driver, **~32–34 GB available**, with ~65 GB
+  not attributable to any process RSS (GB10 unified-memory driver/firmware
+  reservation). The session-serving llama-server (Qwen4-35B, port 9121) is
+  NOT stopped per the GOAL. Consequence: 8B + 8-bit AdamW needs ≈ 42 GB
+  (bf16 weights 14 + bf16 grads 14 + 8-bit states 14) and cannot fit; the
+  on-device tests below decide between the GOAL's Adafactor fallback and a
+  documented downscale.
+- **Bug found by the on-device test:** transformers ≥ 5 only installs
+  `_gradient_checkpointing_func` via `gradient_checkpointing_enable()`, so
+  setting `model.gradient_checkpointing = True` directly (what
+  `experiments/scale_check.py` does) crashed. `_encode` now falls back to
+  `torch.utils.checkpoint.checkpoint`; regression test added.
+- **Safety:** all 8B memory tests run under `systemd-run --scope
+  -p MemoryMax=30G/31G -p MemorySwapMax=0` so a runaway allocation kills only
+  the test, never the OOM-killer's favorite target (the session server).
+- **On-device results:** recorded below when the runs finish.
+
 ---
 
 ## 10. Phase 7 — Validation & parity (test-first)
@@ -779,6 +812,41 @@ memory); that is measured here, not assumed.
   time, peak memory, throughput.
 
 **Do NOT do in Phase 7.** Add a chat template. Add a distributed trainer.
+
+### 10.1 Phase 7 record (executed 2026-12-22, DGX Spark)
+
+- **Harness:** the repo's existing matched-budget comparison
+  (`experiments/compare_training.py`), run on Spark (aarch64 CPU, 2 threads,
+  deterministic algorithms, fixed seeds). 3 seeds × 300 updates, matched
+  parameter budget: RGB 165,184 / Byte 165,184 / BPE 164,995 (spread 0.11%,
+  within the 0.12% guard). `tests/test_phase7_parity.py` proves the harness
+  invariant (matched counts, written JSON, full histories) as a smoke test.
+- **Environment note:** the first Spark attempt crashed with a CUDA OOM from
+  torch 2.14's optimizer health check while a concurrent GPU job held device
+  memory; the harness is CPU-only and was rerun with `CUDA_VISIBLE_DEVICES=""`.
+  Losses reproduced bit-identically across the two runs (determinism check).
+- **Held-out loss (bits per original target byte, seeds 7/17/27):**
+
+  | Mode | bpb (7 / 17 / 27) | mean | exact six-byte suffix (of 64) |
+  |---|---|---|---|
+  | RGB (Pixel, conditional) | 0.350 / 0.276 / 0.278 | 0.301 | 20 / 64 / 64 |
+  | Byte | 0.215 / 0.218 / 0.214 | 0.215 | 64 / 64 / 64 |
+  | BPE | 0.209 / 0.208 / 0.207 | 0.208 | 64 / 64 / 64 |
+
+- **Throughput (wall-clock for the 300-update run + evals, Spark CPU):**
+  RGB 8.7–9.3 s, Byte 11.0–11.2 s, BPE 8.4–8.9 s. At the matched toy budget
+  the Pixel model trains ~20% faster per step than the Byte reference and is
+  on par with BPE.
+- **Versus the pre-modernization Mac baseline** (3 seeds × 300, CPU): RGB
+  improved from 0.412 bpb / 41.1% exact-suffix to 0.301 bpb / 77.1%
+  (Phase 1 modernization: RoPE, RMSNorm, SwiGLU).
+- **Honest parity-gap statement:** on this toy task at ~165k parameters the
+  Pixel RGB factorization does NOT beat Byte/BPE held-out loss (0.30 vs
+  ~0.21 bpb). The structural advantage claimed for the architecture is over
+  byte-level models at scale (one position per 3 bytes → ~3x shorter
+  sequences → less attention work per byte); at this toy scale and budget
+  that advantage does not manifest as a loss win. Measured, not assumed —
+  recorded as a gap.
 
 ---
 

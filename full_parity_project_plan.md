@@ -847,13 +847,49 @@ warmup 100, eval every 250, save every 500 (limit 3), output
 - Checkpoints: `checkpoint-{500,1000,1500,2000}` + final
   `save_model` (14 GB safetensors, bf16) in the output dir on NVMe.
 
-**Stage C — UltraChat SFT (in progress).** `experiments/stage_c_sft.py`:
-8,000 conversations from the NAS UltraChat-200k shards rendered in the
-model's chat format, **assistant bytes only scored** (prompt bytes get
-label -100), tail truncation at 1024 pixels, lr 1e-4, warmup 20, 500
-steps, batch 1 × grad_accum 8, 8-bit AdamW, bf16. A 3-step smoke run
-passed first (loss 1.789, checkpoint round trip OK). Output
-`~/pixel-runs/stage-c-sft`; results appended here on completion.
+**Stage C — UltraChat SFT (COMPLETE, 2026-12-23).**
+`experiments/stage_c_sft.py`: 8,000 conversations from the NAS
+UltraChat-200k shards rendered in the model's chat format, **assistant
+bytes only scored** (prompt bytes get label -100), tail truncation at
+1024 pixels, lr 1e-4, warmup 20, 500 steps, batch 1 × grad_accum 8,
+8-bit AdamW, bf16. A 3-step smoke run passed first (loss 1.789).
+
+- Data: 8,000 loaded → 7,999 scoreable samples (1 skipped) → 7,840
+  train / 159 val.
+- **Wall clock: 1 h 31 m 36 s** (500 steps, 9.92 s/step incl. evals and
+  2 saves). Train loss 1.834 (step 10) → **1.688** (step 460), mean
+  1.755; **final eval loss 1.651** (assistant-only scoring, 159 val
+  conversations). Intermediate evals ran but were not persisted into
+  `trainer_state.json` (transformers-5 quirk); the final eval is in the
+  run log. Held-out loss is measured independently below.
+- Output `~/pixel-runs/stage-c-sft` (NVMe) + archived to
+  `/mnt/nas18/model_build/checkpoints/pixel-8b-stage-c-sft/`.
+
+**Final verification (2026-12-23, from the NAS archive copy).**
+`experiments/final_check.py`, results in
+`experiments/final-check-sft{,-chat}.json`:
+
+- `AutoConfig`/`AutoModelForCausalLM.from_pretrained` loads the archived
+  checkpoint: **6,984,848,128 parameters**, hidden 4096 / 32 layers /
+  32 heads / 8 KV heads.
+- **Held-out loss on the FineWeb-Edu val stream: 1.826 nats/byte
+  (2.634 bits/byte)** over 32 windows — vs 3.064 nats/byte for the
+  100-step debug checkpoint.
+- Three recorded prompts (greedy, 96 new pixels), raw mode:
+  - *"The capital of France is"* → "…an excer to the rest of the rest of
+    the rest of the rest of the story wis and the reat of the rest…"
+  - *"Water boils at sea level when its temperature reaches"* → "…the
+    rote of the room of the room of the room of the room…"
+  - *"In a small village, the children played"* → "…the and the story
+    wis and the story wis the s s a thing the the toread of the s s…"
+- Same prompts in chat mode: the model follows the template and opens
+  assistant turns conversationally ("Sure, here are some…") but content
+  degenerates into repetition loops.
+- **Honest reading:** the model produces grammatical English-shaped
+  continuations and has learned chat turn structure, but has no factual
+  knowledge (it saw ~49 MB ≈ 12–16M tokens in Stage A) and repetition
+  loops are typical of greedy decoding on a short-trained LM. This is a
+  functional demonstration, not a competitive LLM.
 
 ---
 

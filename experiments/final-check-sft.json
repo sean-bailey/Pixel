@@ -1,0 +1,21 @@
+{
+  "model": "/mnt/nas18/model_build/checkpoints/pixel-8b-stage-c-sft",
+  "parameters": 6984848128,
+  "heldout_loss_per_byte": 1.8259090147912502,
+  "heldout_bits_per_byte": 2.63422988075379,
+  "heldout_windows": 32,
+  "generations": [
+    {
+      "prompt": "The capital of France is",
+      "output": "The capital of France is an excer to the rest of the rest of the rest of the rest of the rest of the story wis and the reat of the rest of the rest of the rest of the rest of the rest of the rest of the rest of the rest of the reat of the rest of the rest of the rest of the rest of the rest of the rest of the r"
+    },
+    {
+      "prompt": "Water boils at sea level when its temperature reaches",
+      "output": "Water boils at sea level when its temperature reaches the rote of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of the room of"
+    },
+    {
+      "prompt": "In a small village, the children played",
+      "output": "In a small village, the children played the  and the story wis and the story wis the s s a thing the  the the toread of the s s a thing the  and the story wis the s s a thing the  the the the sing the serve of the the the serve of the s s a thing the the serve of the s s a thing the the serve of the the the serve of the the t"
+    }
+  ]
+}

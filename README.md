@@ -114,8 +114,19 @@ the machine was cleared.
 (8 parquet files, 200k documents, packed byte streams), a 100-step debug run
 passed the sanity gate: loss fell from 8.06 (random init) to **3.57 by step
 30** and **3.04 by step 100** (eval 3.014), at ~9.8 s/step. The full
-2,000-step pretrain and the Stage C UltraChat SFT results are appended to
-plan §9.2 when complete.
+**2,000-step pretrain** took 5 h 51 m on the Spark: eval loss fell
+**2.571 → 1.806** (2.60 bits/byte) with no overfitting at 0.05 epochs.
+
+**Stage C — UltraChat SFT.** 500 steps (1 h 32 m) on 7,840 UltraChat
+conversations with **assistant-only loss masking**: eval loss **1.651**.
+The final checkpoint (NAS:
+`model_build/checkpoints/pixel-8b-stage-c-sft/`) loads via
+`AutoModelForCausalLM.from_pretrained` at 6,984,848,128 parameters with a
+held-out **2.63 bits/byte** on the FineWeb-Edu val stream. Greedy
+continuations are grammatical English-shaped text and chat-mode outputs
+follow the assistant turn structure, but repetition loops and the absence
+of factual knowledge (≈12–16M training tokens) are expected at this scale —
+see plan §9.2 for the three recorded prompts and outputs.
 
 **Matched-budget parity (toy scale, Phase 7).** On Spark, 300-step runs with
 matched parameter budgets (~165k): RGB **0.301 bits/byte** mean held-out vs

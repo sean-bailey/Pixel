@@ -1,0 +1,18 @@
+{
+  "model": "/mnt/nas18/model_build/checkpoints/pixel-8b-stage-c-sft",
+  "parameters": 6984848128,
+  "generations": [
+    {
+      "prompt": "The capital of France is",
+      "output": "user: The capital of France is\nassistant: The erual to the story of the serve of the cook of the s s a pose the room of the s s and s a thing the  In walle of the s s a thing the  In walue of the s s a thing the  the eris the s s a different the serve of the s s a different the serve of the s s a different the serie of the s s a"
+    },
+    {
+      "prompt": "Water boils at sea level when its temperature reaches",
+      "output": "user: Water boils at sea level when its temperature reaches\nassistant: Sure, here are some site of the room of the room of the s seal the seamon of the realized the serve of the s s a thing the  The eriend your compres the routh and the serve of the s s a thing the  In walle of the s s a different the serve of the s s a different the serve of the s s and s "
+    },
+    {
+      "prompt": "In a small village, the children played",
+      "output": "user: In a small village, the children played\nassistant: The erus se the s s a sout of the s s a pose the room of the s  and the seas he the serve of the s s a thing the   are the serve of the s s a dee counter the story of the serve of the s s a thing the  I than one the serve of the s s a different the serve of the s s a different the serve "
+    }
+  ]
+}

@@ -91,6 +91,50 @@ python -m experiments.plot_conditional_benchmark results/conditional_rgb_benchma
 python -m experiments.compare_training --steps 300 --seeds 7 17 27 --output-dir results
 ```
 
+## Full-parity project: training results (DGX Spark)
+
+This repository was used to train a decoder-only Pixel LM from scratch on an
+NVIDIA DGX Spark (GB10, 128 GB unified memory, aarch64). Full measurements,
+incident history and decisions are recorded in
+[`full_parity_project_plan.md`](full_parity_project_plan.md); the numbers
+below are the summary.
+
+**Model.** 8B GOAL config: hidden 4096, 32 layers, 32 heads, 8 KV heads
+(GQA), intermediate 14336 = **6,984,848,128 parameters**, with RoPE, RMSNorm,
+SwiGLU and grouped-query causal SDPA. Pre-modernization checkpoints remain
+loadable through the preserved `PixelLegacyForCausalLM` (strict key-based
+dispatch; legacy migration is covered by `tests/test_legacy_checkpoint.py`).
+
+**Memory proof.** With bf16 weights, 8-bit AdamW (bitsandbytes) and gradient
+checkpointing, the 8B model peaks at **39.4 GiB** (batch 1, block 512) — the
+larger 3.44B fallback config is pinned in the tests but was not needed after
+the machine was cleared.
+
+**Stage A — FineWeb-Edu pretraining.** On a recorded 10BT-sample subset
+(8 parquet files, 200k documents, packed byte streams), a 100-step debug run
+passed the sanity gate: loss fell from 8.06 (random init) to **3.57 by step
+30** and **3.04 by step 100** (eval 3.014), at ~9.8 s/step. The full
+2,000-step pretrain and the Stage C UltraChat SFT results are appended to
+plan §9.2 when complete.
+
+**Matched-budget parity (toy scale, Phase 7).** On Spark, 300-step runs with
+matched parameter budgets (~165k): RGB **0.301 bits/byte** mean held-out vs
+byte 0.215 and BPE 0.208; greedy exact six-byte suffix 20/64/64 vs 64/64 vs
+64/64; per-run wall clock 8.7–9.3 s (RGB) vs 11.0–11.2 s (byte) vs 8.4–8.9 s
+(BPE). The RGB factorization trains slightly slower per step than byte/BPE at
+this scale; the gap is documented honestly in plan §10.1 rather than tuned
+away.
+
+**Caveats.** These runs demonstrate that the pixel architecture trains a
+functional LM end-to-end through the Hugging Face stack
+(`AutoModelForCausalLM`, `save_pretrained`/`from_pretrained`, `generate`,
+chat template). They are not evidence of parity with tokenized LLMs at scale:
+the pretraining is short (thousands of steps, not full epochs) and the toy
+parity experiment shows a real held-out-loss gap versus byte/BPE baselines.
+Multimodal support (ViT encoder + projector, `image_split` insertion,
+causality-proven) is structurally tested but the shipped checkpoints are
+text-only; the COYO alignment stage was intentionally skipped.
+
 ## Evaluation and interpretation
 
 The repository includes controlled synthetic held-out experiments in `experiments/`. These are correctness and methodology demonstrations, not evidence of broad language understanding or superiority to byte/BPE baselines. For claims about efficiency, compare models at matched parameter counts **and** matched wall-clock update time, report multiple paired seeds, and include actual validation BPB and hardware/software metadata.

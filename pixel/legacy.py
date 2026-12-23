@@ -1,20 +1,35 @@
-"""Losslessly load Pixel checkpoints with the original MultiheadAttention layout."""
+"""Losslessly load Pixel checkpoints with the original MultiheadAttention layout.
+
+The modern architecture (RoPE, RMSNorm, SwiGLU, GQA) lives in
+:mod:`pixel.modeling_pixel`. Original and converted checkpoints are loaded into
+:class:`PixelLegacyForCausalLM` below, which preserves the pre-modernization
+architecture exactly so their scores, loss and greedy completions are unchanged.
+"""
 import json
 import re
 from pathlib import Path
 
+import torch
+import torch.nn.functional as F
 from safetensors import safe_open
 from torch import nn
 from transformers import PreTrainedModel
 
 from .configuration_pixel import PixelConfig
+from .modeling_pixel import PixelPreTrainedModel
 
 
 _LEGACY_KEY = re.compile(
     r"(?:pixel\.)?blocks\.\d+\.(?:n[12]\.(?:weight|bias)|attn\.(?:in_proj_(?:weight|bias)|out_proj\.(?:weight|bias)))"
 )
+# Pre-modernization (converted) layout: learned positions and LayerNorm biases.
+# The modern model has neither, so these keys are decisive.
+_CONVERTED_KEY = re.compile(
+    r"(?:pixel\.)?(?:position\.weight|blocks\.\d+\.norm[12]\.bias)"
+)
 _REQUIRED_MODERN = re.compile(
-    r"(?:pixel\.)?(?:condition_[rg]\.weight|blocks\.\d+\.(?:qkv|out_proj)\.(?:weight|bias))"
+    r"(?:pixel\.)?(?:condition_[rg]\.weight|norm\.weight|blocks\.\d+\.(?:qkv|out_proj)\.(?:weight|bias)"
+    r"|blocks\.\d+\.norm[12]\.weight|blocks\.\d+\.mlp\.(?:gate_proj|up_proj|down_proj)\.weight)"
 )
 # Only these exact layer-local names changed in the original Pixel implementation.
 _RENAMES = {
@@ -52,26 +67,93 @@ class _LegacyReader(PreTrainedModel):
         self.post_init()
 
 
+class _ConvertedBlock(nn.Module):
+    """Pre-modernization block with converted names: LayerNorm, fused qkv, GELU."""
+
+    def __init__(self, c):
+        super().__init__()
+        h = c.hidden_size
+        self.num_heads = c.num_attention_heads
+        self.head_dim = h // self.num_heads
+        eps = getattr(c, "layer_norm_eps", 1e-5)
+        self.norm1 = nn.LayerNorm(h, eps=eps)
+        self.qkv = nn.Linear(h, 3 * h, bias=c.attention_bias)
+        self.out_proj = nn.Linear(h, h, bias=c.attention_bias)
+        self.norm2 = nn.LayerNorm(h, eps=eps)
+        self.mlp = nn.Sequential(nn.Linear(h, c.intermediate_size), nn.GELU(),
+                                 nn.Linear(c.intermediate_size, h), nn.Dropout(c.hidden_dropout))
+
+    def forward(self, hidden_states):
+        batch, length, width = hidden_states.shape
+        qkv = self.qkv(self.norm1(hidden_states))
+        q, k, v = qkv.chunk(3, dim=-1)
+        shape = (batch, length, self.num_heads, self.head_dim)
+        q = q.view(shape).transpose(1, 2)
+        k = k.view(shape).transpose(1, 2)
+        v = v.view(shape).transpose(1, 2)
+        attended = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        attended = attended.transpose(1, 2).contiguous().view(batch, length, width)
+        hidden_states = hidden_states + self.out_proj(attended)
+        return hidden_states + self.mlp(self.norm2(hidden_states))
+
+
+class PixelLegacyForCausalLM(PixelPreTrainedModel):
+    """Pre-modernization Pixel architecture, preserved for old checkpoints.
+
+    Learned position embeddings, LayerNorm, GELU MLP and full multi-head
+    attention — identical to the architecture before Phase 1. New training must
+    use :class:`pixel.modeling_pixel.PixelForCausalLM`; this class exists so
+    original and converted checkpoints keep loading losslessly.
+    """
+
+    def __init__(self, config):
+        super().__init__(config)
+        h = config.hidden_size
+        self.input_projection = nn.Linear(3, h)
+        self.position = nn.Embedding(config.max_position_embeddings, h)
+        self.blocks = nn.ModuleList(_ConvertedBlock(config) for _ in range(config.num_hidden_layers))
+        self.norm = nn.LayerNorm(h, eps=getattr(config, "layer_norm_eps", 1e-5))
+        self.channel_heads = nn.ModuleList(nn.Linear(h, 256) for _ in range(3))
+        self.condition_r = nn.Embedding(256, h)
+        self.condition_g = nn.Embedding(256, h)
+        self.post_init()
+
+    def _encode(self, pixel_values, images=None, image_split=None):
+        if images is not None:
+            raise ValueError(
+                "PixelLegacyForCausalLM has no vision support; the Phase 3 vision "
+                "path exists only on the modern PixelForCausalLM")
+        positions = torch.arange(pixel_values.shape[1], device=pixel_values.device)
+        x = self.input_projection(pixel_values.to(self.input_projection.weight.dtype) / 127.5 - 1.0)
+        x = x + self.position(positions).unsqueeze(0)
+        for block in self.blocks:
+            x = block(x)
+        return self.norm(x)
+
+
 def _contains_legacy(keys):
     return any(_LEGACY_KEY.fullmatch(key) for key in keys)
 
 
-def _is_local_legacy(source, kwargs):
-    # Read only the header/index when the standard local safetensors files are present.
-    # On the Hub, variant files or other formats, HF's loading report detects the layout.
+def _contains_converted_legacy(keys):
+    return any(_CONVERTED_KEY.fullmatch(key) for key in keys)
+
+
+def _local_header_keys(source, kwargs):
+    """Weight keys of a local checkpoint, or None when the layout is unknown."""
     state = kwargs.get("state_dict")
     if state is not None:
-        return _contains_legacy(state)
+        return list(state)
     if not isinstance(source, (str, Path)) or kwargs.get("variant") or kwargs.get("use_safetensors") is False:
-        return False
+        return None
     path = Path(source) / (kwargs.get("subfolder") or "")
     single, index = path / "model.safetensors", path / "model.safetensors.index.json"
     if single.is_file():
         with safe_open(single, framework="pt", device="cpu") as weights:
-            return _contains_legacy(weights.keys())
+            return list(weights.keys())
     if index.is_file():
-        return _contains_legacy(json.loads(index.read_text(encoding="utf8"))["weight_map"])
-    return False
+        return list(json.loads(index.read_text(encoding="utf8"))["weight_map"])
+    return None
 
 
 def _raise_on_incomplete(info):
@@ -109,25 +191,40 @@ def _load_legacy(native_loader, source, model_args, kwargs):
     destination_options = {k: v for k, v in kwargs.items() if k not in file_options}
     destination_options.pop("ignore_mismatched_sizes", None)
     destination_options.pop("key_mapping", None)
-    model, loading = native_loader(None, *model_args, config=cfg, state_dict=state,
-                                   output_loading_info=True, **destination_options)
+    model, loading = PixelLegacyForCausalLM.from_pretrained(
+        None, *model_args, config=cfg, state_dict=state,
+        output_loading_info=True, **destination_options)
     _raise_on_incomplete(loading)
     return model, loading
 
 
+def _load_converted(source, kwargs):
+    """Load an already-converted (pre-modernization) checkpoint strictly."""
+    model, info = PixelLegacyForCausalLM.from_pretrained(source, output_loading_info=True, **kwargs)
+    _raise_on_incomplete(info)
+    return model, info
+
+
 def load_pixel_checkpoint(native_loader, pretrained_model_name_or_path=None, *model_args, **kwargs):
-    """Load current or original weights and preserve the caller's HF return type."""
+    """Load current, converted or original weights; preserve the caller's HF return type."""
     source = pretrained_model_name_or_path
     want_info = kwargs.pop("output_loading_info", False)
-    if _is_local_legacy(source, kwargs):
+    keys = _local_header_keys(source, kwargs)
+    if keys is not None and _contains_legacy(keys):
         model, info = _load_legacy(native_loader, source, model_args, kwargs)
+    elif keys is not None and _contains_converted_legacy(keys):
+        model, info = _load_converted(source, kwargs)
     else:
         model, info = native_loader(source, *model_args, output_loading_info=True, **kwargs)
-        if _contains_legacy(info.get("unexpected_keys", ())):
+        unexpected = info.get("unexpected_keys", ())
+        if _contains_legacy(unexpected) or _contains_converted_legacy(unexpected):
             # Applies to remote/variant/bin sources without a local safetensors header.
             # Never return the speculative partially initialized modern model.
             del model
-            model, info = _load_legacy(native_loader, source, model_args, kwargs)
+            if _contains_legacy(unexpected):
+                model, info = _load_legacy(native_loader, source, model_args, kwargs)
+            else:
+                model, info = _load_converted(source, kwargs)
         else:
             missing = [k for k in info.get("missing_keys", ()) if _REQUIRED_MODERN.fullmatch(k)]
             if missing:

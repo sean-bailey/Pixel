@@ -57,3 +57,21 @@ class PixelColor2Text:
 
 encode_text = Text2PixelColor()
 decode_pixels = PixelColor2Text()
+
+
+def encode_image(image, image_size=224):
+    """PIL image -> float tensor [3, image_size, image_size] in [-1, 1].
+
+    Converts to RGB, resizes to ``image_size`` and scales from [0, 255] to
+    [-1, 1], matching the vision encoder's input convention.
+    """
+    from PIL import Image
+
+    if not hasattr(image, "convert"):
+        raise TypeError("encode_image expects a PIL image")
+    image = image.convert("RGB").resize((image_size, image_size), Image.BILINEAR)
+    import torch as _torch
+
+    array = _torch.frombuffer(image.tobytes(), dtype=_torch.uint8)
+    array = array.view(image_size, image_size, 3).permute(2, 0, 1).float()
+    return array / 127.5 - 1.0

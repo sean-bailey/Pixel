@@ -105,6 +105,35 @@ def test_incomplete_legacy_file_refuses_partially_random_weights(tmp_path):
         PixelForCausalLM.from_pretrained(tmp_path)
 
 
+def test_modern_gqa_rope_checkpoint_roundtrips(tmp_path):
+    """Phase 1: a modern checkpoint with RoPE/GQA/SwiGLU loads and round-trips."""
+    from pixel import PixelConfig
+    config = PixelConfig(hidden_size=16, num_hidden_layers=2, num_attention_heads=4,
+                         num_key_value_heads=2, intermediate_size=24,
+                         max_position_embeddings=16)
+    model = PixelForCausalLM(config).eval()
+    model.save_pretrained(tmp_path)
+    restored, info = PixelForCausalLM.from_pretrained(tmp_path, output_loading_info=True)
+    assert not info.get("missing_keys") and not info.get("unexpected_keys")
+    assert restored.config.rope_theta == 10000.0
+    assert restored.config.num_key_value_heads == 2
+    x = torch.randint(0, 256, (1, 6, 3))
+    with torch.no_grad():
+        torch.testing.assert_close(model(x).logits, restored(x).logits)
+
+
+def test_legacy_route_keeps_pre_modernization_architecture(tmp_path):
+    """Original checkpoints load into the preserved legacy architecture:
+    learned positions and LayerNorm, so original scores are reproduced."""
+    torch.manual_seed(43)
+    old = OriginalPixel().eval()
+    write_old(tmp_path, old.state_dict())
+    model = PixelForCausalLM.from_pretrained(tmp_path)
+    assert hasattr(model, "position"), "legacy route must keep learned positions"
+    assert isinstance(model.blocks[0].norm1, nn.LayerNorm)
+    assert not hasattr(model.blocks[0].mlp, "gate_proj"), "legacy route must keep the GELU MLP"
+
+
 def test_incomplete_current_file_requires_conditional_weights(tmp_path):
     from pixel import PixelConfig
     config = PixelConfig(hidden_size=12, num_attention_heads=3, num_hidden_layers=2,

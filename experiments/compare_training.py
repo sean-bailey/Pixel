@@ -14,10 +14,37 @@ from torch import nn
 
 from experiments.train_transformer import BATCH, LR, OUTPUT, STEPS, corpus, suffix_matches
 from pixel import PixelConfig, PixelForCausalLM
-from pixel.modeling_pixel import PixelBlock, PixelPreTrainedModel
+from pixel.modeling_pixel import RMSNorm, SwiGLU, PixelPreTrainedModel
 
 SEEDS = (7, 17, 27)
 MODES = ("RGB", "Byte", "BPE")
+
+
+class ReferenceBlock(nn.Module):
+    """Standard pre-norm block for the Byte/BPE references: full attention with
+    learned positions, RMSNorm and a SwiGLU MLP. Mirrors the Pixel block's
+    compute so the comparison isolates the factorization, not the architecture."""
+
+    def __init__(self, config):
+        super().__init__()
+        h = config.hidden_size
+        self.head_dim = h // config.num_attention_heads
+        self.norm1 = RMSNorm(h, eps=config.rms_norm_eps)
+        self.qkv = nn.Linear(h, 3 * h, bias=False)
+        self.out_proj = nn.Linear(h, h, bias=False)
+        self.norm2 = RMSNorm(h, eps=config.rms_norm_eps)
+        self.mlp = SwiGLU(h, config.intermediate_size)
+
+    def forward(self, x):
+        batch, length, width = x.shape
+        qkv = self.qkv(self.norm1(x))
+        q, k, v = qkv.chunk(3, dim=-1)
+        shape = (batch, length, width // self.head_dim, self.head_dim)
+        q, k, v = (t.view(shape).transpose(1, 2) for t in (q, k, v))
+        attended = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        attended = attended.transpose(1, 2).contiguous().view(batch, length, width)
+        x = x + self.out_proj(attended)
+        return x + self.mlp(self.norm2(x))
 
 
 class TokenLM(PixelPreTrainedModel):
@@ -28,8 +55,8 @@ class TokenLM(PixelPreTrainedModel):
         h = config.hidden_size
         self.tokens = nn.Embedding(vocab_size, h)
         self.positions = nn.Embedding(config.max_position_embeddings, h)
-        self.blocks = nn.ModuleList(PixelBlock(config) for _ in range(config.num_hidden_layers))
-        self.norm = nn.LayerNorm(h, eps=config.layer_norm_eps)
+        self.blocks = nn.ModuleList(ReferenceBlock(config) for _ in range(config.num_hidden_layers))
+        self.norm = RMSNorm(h, eps=config.rms_norm_eps)
         self.head = nn.Linear(h, vocab_size)
         self.post_init()
 

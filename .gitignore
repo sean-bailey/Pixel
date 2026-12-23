@@ -1,8 +1,12 @@
 __pycache__/
 *.py[cod]
+.DS_Store
 .venv/
 dist/
 build/
 *.egg-info/
 .pytest_cache/
 .lake/
+
+# Contains hardware credentials — never commit
+GOAL.md

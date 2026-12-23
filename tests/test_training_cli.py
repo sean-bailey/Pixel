@@ -24,7 +24,10 @@ def test_cli_cpu_optimizer_step_and_checkpoint_reload(tmp_path):
         [sys.executable, str(root / "examples" / "train.py"), "--cpu", "--text", str(path),
          "--output_dir", str(dest), "--block_size", "3", "--batch_size", "1",
          "--epochs", "1", "--hidden_size", "16", "--layers", "1", "--heads", "2",
-         "--seed", "817", "--gradient_checkpointing"],
+         # Warmup makes the first optimizer step's LR exactly 0 (plan: "at
+         # step 0, LR == 0"); disable it so this 1-step smoke test observes a
+         # real weight update.
+         "--warmup_steps", "0", "--seed", "817", "--gradient_checkpointing"],
         cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, timeout=180,
     )

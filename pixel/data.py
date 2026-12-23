@@ -1,5 +1,6 @@
 import errno
 import os
+import random
 from operator import index as as_index
 from pathlib import Path
 
@@ -7,8 +8,56 @@ import torch
 from torch.utils.data import Dataset
 
 
+def pack_documents(docs, bos=2, eos=3):
+    """Pack documents into one byte stream: BOS + UTF-8(doc) + EOS for each.
+
+    BOS/EOS are single bytes (defaults 0x02/0x03, STX/ETX). Returns ``bytes``.
+    """
+    docs = list(docs)
+    if not docs:
+        raise ValueError("Cannot pack an empty document list")
+    for i, doc in enumerate(docs):
+        if not isinstance(doc, str):
+            raise TypeError(f"document {i} must be str, got {type(doc).__name__}")
+        if not doc:
+            raise ValueError(f"document {i} is empty; drop it before packing")
+    stream = bytearray()
+    for doc in docs:
+        stream += bytes((bos,))
+        stream += doc.encode("utf-8")
+        stream += bytes((eos,))
+    return bytes(stream)
+
+
+def deduplicate(docs):
+    """Exact-duplicate removal, preserving first-seen order."""
+    seen = set()
+    unique = []
+    for doc in docs:
+        if doc not in seen:
+            seen.add(doc)
+            unique.append(doc)
+    return unique
+
+
+def train_val_split(docs, seed, val_fraction=0.1):
+    """Seeded, reproducible train/val split with no document overlap."""
+    if not 0.0 < val_fraction < 1.0:
+        raise ValueError(f"val_fraction must be in (0, 1), got {val_fraction}")
+    docs = list(docs)
+    if len(docs) < 2:
+        raise ValueError("Need at least two documents to form a train/val split")
+    shuffled = list(docs)
+    random.Random(seed).shuffle(shuffled)
+    n_val = max(1, round(len(shuffled) * val_fraction))
+    return shuffled[n_val:], shuffled[:n_val]
+
+
 def _utf8_bytes(source):
     """A PathLike always names a file. A string may also be literal text."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        # A packed byte stream (see pack_documents) is used verbatim.
+        return bytearray(source)
     if isinstance(source, str):
         path = Path(source)
         try:

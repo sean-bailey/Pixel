@@ -122,6 +122,15 @@ def test_generation_completes_partial_triplet_and_preserves_prompt_bytes(model):
         model.generate_text("", max_new_pixels=1)
 
 
+def test_modern_model_keeps_conditional_embeddings_without_positions(model):
+    """Phase 1 refactor: conditional R->G->B machinery is unchanged, but the
+    learned position embedding is gone (RoPE replaced it)."""
+    assert not hasattr(model, "position")
+    assert model.condition_r.weight.shape == (256, model.config.hidden_size)
+    assert model.condition_g.weight.shape == (256, model.config.hidden_size)
+    assert model.condition_r.weight.requires_grad and model.condition_g.weight.requires_grad
+
+
 def test_gradient_checkpointing_preserves_loss_and_gradients(model):
     a = model.train()
     b = copy.deepcopy(a)

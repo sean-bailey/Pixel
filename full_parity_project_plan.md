@@ -270,12 +270,14 @@ FineWeb-Edu subset by design), but two gaps were filled via
 `experiments/fetch_extra_datasets.py` (run on Spark, NAS-mounted):
 
 - `model_build/datasets/c4/en-validation/` — C4 `en` validation split
-  (allenai/c4, 364,608 rows) as parquet. Purpose: **cross-distribution
+  (allenai/c4, **364,608 rows verified**, 477 MB parquet; columns
+  text/timestamp/url) as parquet. Purpose: **cross-distribution
   held-out evaluation** — every Stage-1 metric is on the FineWeb-Edu val
   stream (same distribution as training); C4 val gives an independent
   check for the parity verdict.
-- `model_build/datasets/tulu-3-sft-mixture/` — plan Tier 1, previously
-  substituted by UltraChat; fetched for future SFT robustness.
+- `model_build/datasets/tulu-3-sft-mixture/` — **1.4 GB verified**
+  (data/ + README, 8 files); plan Tier 1, previously substituted by
+  UltraChat; fetched for future SFT robustness.
 
 Deliberately NOT fetched (optional, needs a decision): COYO-700M (HF repo
 is 135 GB of *metadata* — captions + image URLs; the images themselves

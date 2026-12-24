@@ -383,6 +383,18 @@ def load_c4_stream(parquet_path, rows):
 # ----------------------------------------------------------------- metrics
 
 
+def _model_device(model):
+    """Device holding the model's parameters.
+
+    Eval batches are collated on CPU; the Trainer moves training batches via
+    its accelerator, but the manual held-out loops must move them themselves.
+    (S2 pixel s42 crashed at the first eval batch with mat1-on-CPU vs
+    cuda:0 weights after 5+ hours of training — this helper is the fix.)
+    """
+    device = getattr(model, "device", None)
+    return device if device is not None else next(model.parameters()).device
+
+
 @torch.no_grad()
 def heldout_bits_per_byte(model, arm, dataset, tokenizer=None, batch_size=4,
                           max_windows=None):
@@ -394,6 +406,7 @@ def heldout_bits_per_byte(model, arm, dataset, tokenizer=None, batch_size=4,
     is exact per arm and recorded, so the normalization is honest.
     """
     model.eval()
+    device = _model_device(model)
     collator = ParityCollator()
     inverse = ({v: k for k, v in tokenizer.get_vocab().items()}
                if arm == "bpe" else None)
@@ -403,7 +416,7 @@ def heldout_bits_per_byte(model, arm, dataset, tokenizer=None, batch_size=4,
     count = len(dataset) if max_windows is None else min(max_windows, len(dataset))
     for start in range(0, count, batch_size):
         rows = [dataset[i] for i in range(start, min(start + batch_size, count))]
-        batch = collator(rows)
+        batch = {k: v.to(device) for k, v in collator(rows).items()}
         if arm == "pixel":
             outputs = model(pixel_values=batch["pixel_values"], labels=batch["labels"])
             scored = (batch["labels"].shape[1] - 1) * 3 * len(rows)
@@ -449,6 +462,7 @@ def suffix_accuracy(model, arm, dataset, tokenizer=None, batch_size=8,
     correct prediction is never rejected.
     """
     model.eval()
+    device = _model_device(model)
     correct = 0
     total = 0
     count = len(dataset) if max_windows is None else min(max_windows, len(dataset))
@@ -458,14 +472,14 @@ def suffix_accuracy(model, arm, dataset, tokenizer=None, batch_size=8,
         indices = list(range(start, min(start + batch_size, count)))
         rows = [dataset[i] for i in indices]
         if arm == "pixel":
-            pixels = torch.stack([r["pixel_values"][:-2] for r in rows])
-            targets = torch.stack([r["pixel_values"][-2:] for r in rows])
+            pixels = torch.stack([r["pixel_values"][:-2] for r in rows]).to(device)
+            targets = torch.stack([r["pixel_values"][-2:] for r in rows]).to(device)
             generated = model.generate_pixels(pixels, max_new_pixels=2,
                                               do_sample=False, top_k=0)
             correct += int((generated[:, -2:] == targets).flatten(1).all(1).sum())
         elif arm == "byte":
-            context = torch.stack([r["input_ids"][:-6] for r in rows])
-            targets = torch.stack([r["input_ids"][-6:] for r in rows])
+            context = torch.stack([r["input_ids"][:-6] for r in rows]).to(device)
+            targets = torch.stack([r["input_ids"][-6:] for r in rows]).to(device)
             generated = context
             for _ in range(6):
                 prediction = model(input_ids=generated).logits[:, -1].argmax(-1, keepdim=True)
@@ -478,7 +492,7 @@ def suffix_accuracy(model, arm, dataset, tokenizer=None, batch_size=8,
                 context_ids = tokenizer.encode(window[:-6].decode("latin-1")).ids
                 gen = list(context_ids)
                 for _ in range(8):
-                    batched = torch.tensor([gen], dtype=torch.long)
+                    batched = torch.tensor([gen], dtype=torch.long).to(device)
                     prediction = model(input_ids=batched).logits[:, -1].argmax(-1).item()
                     gen.append(prediction)
                 continuation = "".join(inverse[t] for t in gen[len(context_ids):])

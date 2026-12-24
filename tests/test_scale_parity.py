@@ -34,10 +34,13 @@ from experiments.scale_parity import (  # noqa: E402
     bpe_reconstruct,
     byte_param_count,
     fit_bpe_tokenizer,
+    heldout_bits_per_byte,
     load_c4_stream,
+    make_model,
     param_pin,
     pixel_param_count,
     solve_intermediate,
+    suffix_accuracy,
 )
 from pixel.data import pack_documents  # noqa: E402
 from pixel.modeling_pixel import PixelBlock  # noqa: E402
@@ -270,6 +273,35 @@ def test_byte_lm_gradient_checkpointing_fallback():
     out = model(input_ids=ids, labels=ids)
     out.loss.backward()
     assert all(p.grad is not None for p in model.parameters())
+
+
+# ------------------------------------------------------- eval device placement
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_eval_moves_cpu_batches_to_cuda_model():
+    """Regression (S2 pixel s42 crash, 2026-12-24): held-out eval batches are
+    collated on CPU while the trained model lives on CUDA. The manual eval
+    loops (``heldout_bits_per_byte``, ``suffix_accuracy``) must move every
+    batch tensor to the model device — the Trainer moves training batches via
+    its accelerator, but these loops did not, and the first eval batch died
+    with a mat1-on-CPU vs cuda:0 RuntimeError after 5+ hours of training."""
+    backbone = dict(hidden_size=64, num_hidden_layers=2, num_attention_heads=4,
+                    num_key_value_heads=2)
+    stream = _tiny_stream()
+    tokenizer = fit_bpe_tokenizer(stream.decode("latin-1"), vocab_size=384)
+    for arm, block, seq in (("pixel", 12, 4), ("byte", 12, 16), ("bpe", 15, 16)):
+        kw = {"tokenizer": tokenizer} if arm == "bpe" else {}
+        dataset = ByteWindowDataset(stream, block, arm, **kw)
+        vocab = 256 if arm == "byte" else (
+            tokenizer.get_vocab_size() if arm == "bpe" else 256)
+        model = make_model(arm, 128, vocab, backbone, max_seq_len=seq,
+                           use_cuda=True, dtype=torch.bfloat16)
+        heldout = heldout_bits_per_byte(model, arm, dataset, batch_size=2, **kw)
+        assert heldout["bpb"] > 0
+        assert heldout["windows"] == len(dataset)
+        suffix = suffix_accuracy(model, arm, dataset, batch_size=2, **kw)
+        assert suffix["suffix_total"] == len(dataset)
 
 
 # ---------------------------------------------------------------- tokenizer

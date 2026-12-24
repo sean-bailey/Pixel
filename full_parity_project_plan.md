@@ -1076,13 +1076,20 @@ steps at 3 windows/step (≈ ×3/8 per step, estimated): pixel 2.6 h, byte
 5.9 h, bpe 2.2 h. Options (a)/(b)/(c) presented to the user with these
 numbers; S2 not launched without the decision.
 
-**Phase S2 — steps-matched main comparison (PENDING budget decision).**
-3 arms × 2 seeds (42, 43). `~/pixel-runs/launch_s2.sh` (updated: derives
-warmup as max(20, 5% of STEPS) — 2000→100, 750→38 — so a reduced-step run
-keeps S2's 5% warmup ratio; `WARMUP_STEPS` overrides). Knobs: `STEPS`
-(default 2000), `BATCH_SIZE`/`GRAD_ACCUM` (default 2/4 = 8 windows/step =
-24,576 bytes/step). GOAL's "stop and report rather than exceed" requires
-the user's decision before S2 launches.
+**Phase S2 — steps-matched main comparison (RUNNING, launched 2026-12-24
+06:18 EST, unit `s2-parity`, `~/pixel-runs/launch_s2.sh`).** 3 arms × 2
+seeds (42, 43) × 2,000 steps, 8 windows/step (24,576 bytes/step), warmup
+100, save_steps 500 (limit 2), final FineWeb+C4 eval per run.
+**User decision 2026-12-24: option (a)** — keep the spec's 2,000 steps for
+all arms, explicitly accepting byte runs above the ≤7 h/run cap (conservative
+projection ~15.9 h at S1 average s/step; refined steady-state projection
+~14.5 h) and pixel at ~5.8–7.0 h (under/at cap), bpe ~4.5–5.8 h. Projected
+S2 total ≈ 49.5–57.5 h (≈2.1–2.4 days) — within the ~4-day budget; S3
+(~12.5 h) follows. Refined projections amortize the 4 checkpoint saves over
+2,000 steps instead of 200 (steady-state pixel ~10.0, byte ~25.9, bpe ~7.8
+s/step). Fail-fast launcher; a local watcher polls until completion.
+Launcher derives warmup as max(20, 5% of STEPS) (2000→100); `WARMUP_STEPS`/
+`STEPS`/`BATCH_SIZE`/`GRAD_ACCUM` env knobs override.
 
 **Phase S3 — wall-clock-matched (PENDING).** 3 arms × 1 seed at equal wall
 clock (~4 h), steps adjusted per S1 s/step: pixel ≈ 1,148 steps, byte ≈

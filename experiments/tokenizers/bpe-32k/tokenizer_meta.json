@@ -1,0 +1,8 @@
+{
+  "vocab_size": 32000,
+  "requested": 32000,
+  "trained_on": "/home/seanbailey/pixel-data/train-sample-1MB.bin",
+  "train_bytes": 1048576,
+  "seconds": 448.4857757740101,
+  "command": "scale_parity.py --train-tokenizer --data /home/seanbailey/pixel-data/train-sample-1MB.bin --bpe_vocab 32000 --output_dir /home/seanbailey/pixel-data/bpe-32k"
+}

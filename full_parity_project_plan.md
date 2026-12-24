@@ -998,6 +998,80 @@ memory); that is measured here, not assumed.
   that advantage does not manifest as a loss win. Measured, not assumed —
   recorded as a gap.
 
+### 10.2 Stage 2 — Scale-parity verdict (IN PROGRESS, GOAL)
+
+Stage 1 (§3–§10, commit `e5a289a`) proved the pixel pipeline trains a
+functional 8B LLM end-to-end. Stage 2 answers the question Stage 1 could
+not: **at matched budget AND matched wall clock on real web text, does RGB
+pixel modeling hold its own against byte-level and BPE baselines at 8B?**
+A negative verdict is a successful outcome; the deliverable is the
+defensible measurement, not a favorable number. Harness:
+`experiments/scale_parity.py` (commit `3f3bf13`, 16 tests) +
+`tests/test_scale_parity.py`. All three arms share the backbone
+(hidden 4096 / layers 32 / heads 32 / kv_heads 8, RoPE, RMSNorm, SwiGLU,
+GQA, causal SDPA); `intermediate_size` is solved per arm to pin the
+parameter count within ±0.5% of the Pixel 8B count (6,984,848,128):
+pixel 14336 (exact), byte 14344 (−0.0002%), bpe 13682 (−0.0040%). Data
+parity: every arm consumes byte-identical 3072-byte windows (1024 pixels,
+stride 3071) of the recorded 952 MB FineWeb-Edu subset, so the HF seeded
+sampler yields identical indices per arm. Eval: FineWeb-Edu val at
+1536-byte windows (629 windows) + C4 `en` val (first 1024 recorded rows,
+BOS/EOS-packed); greedy six-byte suffix accuracy; identical procedure per
+arm. BPE loss is normalized per original byte (bits/byte); suffix metrics
+decode the BPE output to bytes.
+
+**BPE tokenizer (COMPLETE, 2026-12-24, DGX Spark).** Pure byte-level BPE
+(`models.BPE()`, NO pre-tokenizer, NO decoder; full 256-char latin-1
+alphabet prepended) — avoids GPT-2 ByteLevel's UTF-8 double-encoding and
+keeps the BPE arm byte-identical and corruption-free on suffix
+reconstruction. Trained on a **1 MB sample** (prefix of the recorded
+952 MB train stream) — *not* the full stream: the `tokenizers` BpeTrainer
+is superlinear in corpus size (measured on Spark: 50 KB→2.2 s/vocab 14,137;
+100 KB→5.8 s/24,044; 200 KB→16.9 s/**32,000**; 500 KB→81.1 s/32,000;
+1 MB→448 s/32,000), so the full 952 MB stream is infeasible (extrapolated
+~months); 1 MB is ~0.1% of the subset, still "recorded subset only", and
+comfortably reaches 32k merges. Command:
+`scale_parity.py --train-tokenizer --data ~/pixel-data/train-sample-1MB.bin
+--bpe_vocab 32000 --output_dir ~/pixel-data/bpe-32k` (448.5 s). Verified:
+vocab_size=32000 (exact); all 256 single-byte tokens present (0 missing);
+byte round-trip exact on real recorded val bytes at 3 offsets (incl.
+288–775 high bytes ≥0x80 per 50 KB); invalid-UTF-8 stress (lone
+continuation bytes) round-trips; compression ≈4.5–5.1 bytes/token.
+Artifacts: `~/pixel-data/bpe-32k/tokenizer.json` (2.3 MB) +
+`tokenizer_meta.json` (vocab, bytes, seconds, command) on Spark NVMe; vocab
+committed to the repo at `experiments/tokenizers/bpe-32k/` for
+reproducibility (command recorded in meta, not just on disk).
+
+**Phase S1 — calibration (RUNNING, launched 2026-12-24T02:26 EST).**
+200 steps × {pixel, byte, bpe}, sequential, `--no_eval`, unit
+`s1-calibration` (`~/pixel-runs/launch_s1.sh`), logs
+`~/pixel-runs/scale-parity/`. Purpose: measure s/step + peak memory per arm
+to (a) gate stability (initial loss ≈ ln(256)≈5.55, must drop <5.0 within
+~100 steps) and (b) project the byte-arm 2,000-step wall clock against the
+≤7 h/run budget cap. Pixel arm started clean: param pin exact
+(6,984,848,128, deviation 0.0), 9.4–10.0 s/it (matches the Stage A 9.86
+s/step baseline). Results table to be filled in on completion.
+
+**Phase S2 — steps-matched main comparison (PENDING budget decision).**
+3 arms × 2 seeds (42, 43) × 2,000 steps. The byte arm is projected to
+exceed the ≤7 h/run cap at 2,000 steps (~3× the pixel per-step cost, since
+byte uses 1 position/byte vs pixel's 3 bytes/position → ~3× FFN+attention
+work). Options to surface to the user once S1 s/step is measured: (a) allow
+byte S2 runs to exceed 7 h (total budget still fits); (b) cut S2 to ~750
+steps for all arms (byte fits 7 h, keeps 8 windows/step); (c) cut S2 to
+3 windows/step for all arms (keeps 2,000 steps, smaller effective batch).
+GOAL's "stop and report rather than exceed" requires the user's decision
+before S2 launches.
+
+**Phase S3 — wall-clock-matched (PENDING).** 3 arms × 1 seed at equal wall
+clock (~4 h), steps adjusted per S1 s/step.
+
+**Phase S4 — verdict (PENDING).** Results tables, dual-matched comparison,
+FineWeb-Edu + C4 val bits/byte per arm, per-arm generation samples (3
+prompts each, greedy), verdict paragraph with confidence limits (2 seeds,
+one corpus slice, one hardware); README updated; checkpoints archived to
+`/mnt/nas18/model_build/checkpoints/scale-parity/`.
+
 ---
 
 ## 11. Cross-cutting concerns

@@ -16,6 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +34,7 @@ from experiments.scale_parity import (  # noqa: E402
     bpe_reconstruct,
     byte_param_count,
     fit_bpe_tokenizer,
+    load_c4_stream,
     param_pin,
     pixel_param_count,
     solve_intermediate,
@@ -282,6 +284,40 @@ def test_fit_bpe_tokenizer_vocab_and_roundtrip():
     sample = "the cat sat on the mat.\n"
     ids = tokenizer.encode(sample).ids
     assert bpe_reconstruct(tokenizer, ids) == sample.encode("latin-1")
+
+
+# ---------------------------------------------------------------- C4 eval
+
+
+def test_load_c4_stream_packs_rows_with_bos_eos(tmp_path):
+    """load_c4_stream reads the first ``rows`` C4 text rows and packs them with
+    the training convention (BOS 0x02 + UTF-8(doc) + EOS 0x03 per document),
+    matching what every arm is scored on. Synthetic parquet -> runs on Mac and
+    Spark with no NAS dependency."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    texts = [
+        "the cat sat",
+        "on the mat\n",
+        "a third doc with non-ascii éè",  # UTF-8 multi-byte -> byte length > char length
+    ]
+    path = tmp_path / "c4.parquet"
+    pq.write_table(pa.table({"text": texts}), path)
+
+    stream = load_c4_stream(str(path), 3)
+    assert stream == pack_documents(texts)
+    # BOS/EOS convention: one 0x02 BOS and one 0x03 EOS per document.
+    assert stream[0] == 0x02
+    assert stream.count(bytes([0x03])) == 3
+    # UTF-8 encoding is used (not latin-1): the non-ascii doc expands.
+    assert len(stream) == sum(1 + len(t.encode("utf-8")) + 1 for t in texts)
+
+    # Fewer rows requested than available -> only the first `rows` are packed.
+    assert load_c4_stream(str(path), 2) == pack_documents(texts[:2])
+    # More rows requested than available -> ValueError (recorded, not silent).
+    with pytest.raises(ValueError):
+        load_c4_stream(str(path), 10)
 
 
 # ---------------------------------------------------------------- CLI smoke

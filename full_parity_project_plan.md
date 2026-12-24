@@ -1091,6 +1091,23 @@ s/step). Fail-fast launcher; a local watcher polls until completion.
 Launcher derives warmup as max(20, 5% of STEPS) (2000→100); `WARMUP_STEPS`/
 `STEPS`/`BATCH_SIZE`/`GRAD_ACCUM` env knobs override.
 
+**S2 first attempt — failure at final eval (pixel s42), fixed.** The first
+run (pixel s42, 06:18–11:39 EST) completed all 2,000 steps and saved
+checkpoint-2000 + the final model (11:37/11:39), then crashed at the first
+held-out eval batch: `RuntimeError: mat1 is on cpu, different from other
+tensors on cuda:0` — `heldout_bits_per_byte`/`suffix_accuracy` pass
+CPU-collated tensors to a CUDA model (the Trainer moves training batches via
+its accelerator; the manual eval loops did not). S1 ran `--no_eval`, so the
+path was never exercised before S2, and the CPU smoke test cannot catch it
+(device placement is a no-op on CPU). Fix (commit `d78c39d`): `_model_device()`
+helper + move every eval batch tensor to the model device in both metrics
+functions. Test-first: a new CUDA-gated regression test reproduces the exact
+RuntimeError against the old harness (red on Spark, 2.6 s) and passes with
+the fix — Spark 166 passed / 1 skipped, Mac 164 passed / 3 skipped. The
+pixel s42 checkpoint is recovered via `--eval_only` (no retraining); the
+launcher is now resumable (skips runs whose output dir already holds
+results/eval JSON) and S2 relaunches with the remaining runs.
+
 **Phase S3 — wall-clock-matched (PENDING).** 3 arms × 1 seed at equal wall
 clock (~4 h), steps adjusted per S1 s/step: pixel ≈ 1,148 steps, byte ≈
 506, bpe ≈ 1,390 (warmup 5% each). Byte gets FEWER steps, not more (the

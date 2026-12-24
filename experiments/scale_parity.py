@@ -1,0 +1,742 @@
+"""Stage 2 Phase S0: the scale-parity harness (GOAL.md; plan section 10.2).
+
+Trains three 8B arms on the SAME recorded byte stream and measures which
+factorization — Pixel-RGB, Byte (256-way), or BPE-32k — holds its own under
+matched steps AND matched wall clock. A negative verdict is a success.
+
+Design decisions (all recorded here so the runs are reproducible):
+
+- Arms share one backbone family: hidden 4096, 32 layers, 32 heads, 8 KV
+  heads, RoPE/RMSNorm/SwiGLU/GQA/causal-SDPA. The Byte/BPE arms reuse
+  ``PixelBlock`` verbatim; only embeddings/head and the input factorization
+  differ. ``intermediate_size`` is solved per arm so every arm's parameter
+  count lands within 0.5% of the Pixel target 6,984,848,128 (verified
+  arithmetically by ``solve_intermediate`` + tests).
+- Data parity: every arm consumes byte-identical windows of the recorded
+  FineWeb-Edu subset (``~/pixel-data/10BT-f8-d200000-s42-train.bin``).
+  A window is ``block_bytes`` consecutive bytes (default 3072 = 1024 pixels,
+  the Stage A block size) with a 1-byte overlap stride. Dataset length is
+  computed from the byte stream alone, so all arms have identical lengths and
+  the HF seeded sampler yields identical window indices for every arm.
+- BPE: pure byte-level BPE (32k vocab) trained on the recorded subset ONLY.
+  The stream is decoded latin-1 (a bijection between bytes and characters)
+  and tokenized with a BPE model that has NO pre-tokenizer and NO decoder, so
+  there is no UTF-8 step anywhere: the GPT-2 ByteLevel pair would
+  double-encode bytes >= 0x80 and the BPE arm would not see the same bytes as
+  the other arms. Here windows that split UTF-8 sequences round-trip exactly
+  and the BPE arm sees the same bytes byte for byte. Bytes are recovered with
+  ``bpe_reconstruct`` (concatenate token characters, latin-1-encode). Loss is
+  normalized per ORIGINAL byte, never per token.
+- Held-out metrics, identical for every arm: bits/byte on >= 512 FineWeb-Edu
+  validation windows (the recorded val split is 0.97 MB, so eval windows are
+  1536 bytes = 512 pixels -> 629 windows), greedy six-byte suffix accuracy on
+  the same windows, and bits/byte on C4 validation using the first
+  ``--c4_rows`` parquet rows (recorded indices, packed with the same
+  BOS/EOS convention as training).
+- Training stack: bf16 on CUDA, 8-bit AdamW (bitsandbytes), lr 3e-4,
+  wd 0.01, cosine + 100-step warmup, gradient checkpointing, memory watchdog.
+  Reuses ``pixel.trainer``.
+
+Commands (run from ~/Pixel on the Spark with PYTHONPATH=.):
+
+    # 1. Train the BPE tokenizer on the recorded subset (once):
+    ~/pixel-venv/bin/python experiments/scale_parity.py \
+        --train-tokenizer --data ~/pixel-data/10BT-f8-d200000-s42-train.bin \
+        --bpe_vocab 32000 --output_dir ~/pixel-data/bpe-32k
+
+    # 2. One parity run (calibrate with --steps 200):
+    ~/pixel-venv/bin/python experiments/scale_parity.py \
+        --arm byte --seed 42 --steps 2000 \
+        --data ~/pixel-data/10BT-f8-d200000-s42-train.bin \
+        --val_data ~/pixel-data/10BT-f8-d200000-s42-val.bin \
+        --tokenizer ~/pixel-data/bpe-32k \
+        --output_dir ~/pixel-runs/scale-parity/byte-s42
+
+    # 3. Re-evaluate a finished checkpoint without training:
+    ... --arm pixel --eval_only --no_eval ...
+"""
+import argparse
+import json
+import math
+import platform
+import time
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import transformers
+from torch.utils.data import Dataset
+from transformers import set_seed
+
+from pixel import PixelConfig, PixelForCausalLM, PixelTrainer, register_auto_classes
+from pixel.modeling_pixel import (
+    CausalLMOutput,
+    PixelBlock,
+    PixelPreTrainedModel,
+    RMSNorm,
+    rotary_embedding,
+)
+from pixel.trainer import install_memory_watchdog, resolve_precision, training_args
+
+ARMS = ("pixel", "byte", "bpe")
+PIXEL_TARGET_PARAMS = 6_984_848_128  # verified Stage A count (plan §9.2)
+BPE_VOCAB_SIZE = 32_000
+DEFAULT_BLOCK_BYTES = 3072        # = 1024 pixels, the Stage A block size
+DEFAULT_EVAL_BLOCK_BYTES = 1536   # = 512 pixels; 629 windows over the 0.97 MB val split
+DEFAULT_C4_ROWS = 1024
+# Backbone shared by all arms (plan §9.1 GOAL config).
+DEFAULT_BACKBONE = dict(hidden_size=4096, num_hidden_layers=32,
+                        num_attention_heads=32, num_key_value_heads=8)
+PIXEL_INTERMEDIATE = 14336
+PARAM_TOLERANCE = 0.005  # ±0.5%
+
+
+# --------------------------------------------------------------- arithmetic
+
+
+def byte_param_count(vocab, intermediate, hidden=4096, layers=32,
+                     num_heads=32, kv_heads=8):
+    """Closed-form trainable count for the ByteLM reference arm.
+
+    Token embedding + per-block (two norms, QKV, output, SwiGLU) + final
+    norm + untied LM head (no bias). Mirrors ``ByteLM.__init__`` exactly;
+    the test suite pins the two together on a small config.
+    """
+    head_dim = hidden // num_heads
+    kv_dim = kv_heads * head_dim
+    per_block = 2 * hidden + hidden * (hidden + 2 * kv_dim) + hidden * hidden \
+        + 3 * hidden * intermediate
+    return 2 * vocab * hidden + layers * per_block + hidden
+
+
+def bpe_param_count(vocab, intermediate, **kwargs):
+    """Same backbone as the byte arm; only the vocabulary differs."""
+    return byte_param_count(vocab, intermediate, **kwargs)
+
+
+def pixel_param_count(intermediate=PIXEL_INTERMEDIATE, **backbone):
+    """Closed-form count for the Pixel arm (delegates to the config)."""
+    return PixelConfig.param_count(PixelConfig(intermediate_size=intermediate,
+                                               **backbone))
+
+
+def solve_intermediate(arm, bpe_vocab, backbone=None,
+                       target=PIXEL_TARGET_PARAMS):
+    """Intermediate width for one arm, within tolerance of ``target``.
+
+    ``target`` defaults to the recorded 8B Pixel count; the test suite and
+    downscale runs pass the Pixel count of their own backbone instead.
+    """
+    backbone = backbone or DEFAULT_BACKBONE
+    if arm == "pixel":
+        count = pixel_param_count(**backbone)
+        if abs(count - target) > PARAM_TOLERANCE * target:
+            raise ValueError(f"pixel arm count {count:,} off target {target:,}")
+        return PIXEL_INTERMEDIATE
+    vocab = 256 if arm == "byte" else bpe_vocab
+    dims = dict(hidden=backbone["hidden_size"], layers=backbone["num_hidden_layers"],
+                num_heads=backbone["num_attention_heads"],
+                kv_heads=backbone["num_key_value_heads"])
+    per_layer = byte_param_count(vocab, 2, **dims) - byte_param_count(vocab, 1, **dims)
+    at_one = byte_param_count(vocab, 1, **dims)
+    if target <= at_one:
+        raise ValueError("target smaller than the minimal reference model")
+    # The count is affine in the intermediate width: solve, pick the nearer
+    # integer, then verify the pin.
+    estimate = (target - at_one) / per_layer
+    best = min((math.floor(estimate), math.ceil(estimate)),
+               key=lambda w: abs(byte_param_count(vocab, w, **dims) - target))
+    count = byte_param_count(vocab, best, **dims)
+    if abs(count - target) > PARAM_TOLERANCE * target:
+        raise ValueError(f"{arm} arm cannot match {target:,} within "
+                         f"{PARAM_TOLERANCE:.1%} (best {count:,})")
+    return best
+
+
+def param_pin(count, target=PIXEL_TARGET_PARAMS):
+    """Report the parameter pin for a count: deviation and tolerance verdict."""
+    deviation = (count - target) / target
+    return {"count": count, "target": target, "deviation": deviation,
+            "tolerance": PARAM_TOLERANCE,
+            "within_tolerance": abs(deviation) <= PARAM_TOLERANCE}
+
+
+# -------------------------------------------------------------------- model
+
+
+class ByteLM(PixelPreTrainedModel):
+    """Token-level reference arm: learned embeddings + untied head.
+
+    The backbone blocks are the SAME ``PixelBlock`` modules the Pixel arm
+    uses (RoPE, RMSNorm, SwiGLU, grouped-query causal SDPA), so the
+    comparison isolates the input factorization, not the architecture.
+    Loss is the mean NLL per scored token (per byte for the byte arm,
+    per token for BPE — the metrics normalize by original bytes).
+    """
+
+    config_class = PixelConfig
+    base_model_prefix = "byte"
+    main_input_name = "input_ids"
+
+    def __init__(self, config):
+        super().__init__(config)
+        h = config.hidden_size
+        self.token_embedding = nn.Embedding(config.vocab_size, h)
+        self.blocks = nn.ModuleList(PixelBlock(config)
+                                    for _ in range(config.num_hidden_layers))
+        self.norm = RMSNorm(h, eps=config.rms_norm_eps)
+        self.lm_head = nn.Linear(h, config.vocab_size, bias=False)
+        self.gradient_checkpointing = False
+        self.post_init()
+
+    def _encode(self, input_ids):
+        # Embedding indices stay long; the output takes the weight dtype.
+        x = self.token_embedding(input_ids)
+        head_dim = self.config.hidden_size // self.config.num_attention_heads
+        cos, sin = rotary_embedding(x.shape[1], head_dim, self.config.rope_theta,
+                                    x.device, x.dtype)
+        for block in self.blocks:
+            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+                # transformers >= 5 only installs _gradient_checkpointing_func
+                # via gradient_checkpointing_enable(); fall back to torch's.
+                fn = getattr(self, "_gradient_checkpointing_func", None)
+                if fn is None:
+                    from torch.utils.checkpoint import checkpoint as fn
+                x = fn(block.__call__, x, cos, sin)
+            else:
+                x = block(x, cos, sin)
+        return self.norm(x)
+
+    def forward(self, input_ids=None, labels=None, **kwargs):
+        """Logits at position t predict token t+1; -100 labels are ignored."""
+        hidden = self._encode(input_ids)
+        logits = self.lm_head(hidden)
+        loss = None
+        if labels is not None:
+            if not isinstance(labels, torch.Tensor) or labels.shape != input_ids.shape:
+                raise ValueError("labels must have the same shape as input_ids")
+            targets = labels[:, 1:].long()
+            nll = F.cross_entropy(logits[:, :-1].reshape(-1, logits.shape[-1]).float(),
+                                  targets.reshape(-1), ignore_index=-100,
+                                  reduction="sum")
+            loss = nll / (targets != -100).sum().clamp_min(1)
+        return CausalLMOutput(loss=loss, logits=logits)
+
+
+def make_model(arm, intermediate, vocab, backbone, max_seq_len, use_cuda, dtype):
+    """Instantiate one arm on the target device/dtype without CPU spikes."""
+    config = PixelConfig(intermediate_size=intermediate,
+                         max_position_embeddings=max_seq_len, **backbone)
+    if arm != "pixel":
+        config.vocab_size = vocab
+    if use_cuda:
+        old = torch.get_default_dtype()
+        torch.set_default_dtype(dtype)
+        try:
+            with torch.device("cuda"):
+                model = PixelForCausalLM(config) if arm == "pixel" else ByteLM(config)
+        finally:
+            torch.set_default_dtype(old)
+    else:
+        model = PixelForCausalLM(config) if arm == "pixel" else ByteLM(config)
+    return model
+
+
+# -------------------------------------------------------------------- data
+
+
+class ByteWindowDataset(Dataset):
+    """Byte-identical windows over one packed stream, viewed per arm.
+
+    Window ``i`` covers bytes ``[i*(block-1), i*(block-1) + block)``. The
+    length depends only on the stream and block size, so every arm has the
+    same length and the HF seeded sampler yields the same indices everywhere.
+    """
+
+    def __init__(self, stream, block_bytes, arm, tokenizer=None):
+        if arm not in ARMS:
+            raise ValueError(f"unknown arm {arm!r}")
+        if arm == "pixel" and block_bytes % 3:
+            raise ValueError("pixel windows must contain whole RGB pixels")
+        if block_bytes < 4:
+            raise ValueError("block_bytes must be >= 4")
+        if arm == "bpe" and tokenizer is None:
+            raise ValueError("the BPE arm needs a tokenizer")
+        self.arm = arm
+        self.block_bytes = block_bytes
+        self.stride = block_bytes - 1
+        self.data = torch.frombuffer(bytearray(stream), dtype=torch.uint8)
+        self.count = 1 + (len(stream) - block_bytes) // self.stride
+        if self.count < 1:
+            raise ValueError("stream shorter than one window")
+        self.tokenizer = tokenizer
+
+    def __len__(self):
+        return self.count
+
+    def window_bytes(self, index):
+        """The raw bytes of one window (needed for exact BPE suffix checks)."""
+        start = index * self.stride
+        return self.data[start:start + self.block_bytes].numpy().tobytes()
+
+    def __getitem__(self, index):
+        if index < 0 or index >= self.count:
+            raise IndexError(index)
+        start = index * self.stride
+        chunk = self.data[start:start + self.block_bytes]
+        if self.arm == "pixel":
+            pixels = chunk.view(-1, 3).float()
+            return {"pixel_values": pixels, "labels": chunk.view(-1, 3).long()}
+        if self.arm == "byte":
+            ids = chunk.long()
+            return {"input_ids": ids, "labels": ids.clone()}
+        # BPE: latin-1 is a bijection bytes<->characters, so windows that
+        # split UTF-8 sequences still round-trip exactly.
+        text = chunk.numpy().tobytes().decode("latin-1")
+        ids = torch.tensor(self.tokenizer.encode(text).ids, dtype=torch.long)
+        return {"input_ids": ids, "labels": ids.clone()}
+
+
+class ParityCollator:
+    """Stack fixed-shape arms; right-pad token arms (labels -100 on pads).
+
+    Right-padding is safe for causal training: real positions never attend
+    to later pad positions, and pad outputs are masked out of the loss.
+    """
+
+    def __call__(self, rows):
+        if not rows:
+            raise ValueError("Cannot collate an empty batch")
+        keys = rows[0].keys()
+        if "pixel_values" in keys:
+            return {key: torch.stack([row[key] for row in rows]) for key in keys}
+        max_len = max(row["input_ids"].numel() for row in rows)
+        input_ids = torch.zeros((len(rows), max_len), dtype=torch.long)
+        labels = torch.full((len(rows), max_len), -100, dtype=torch.long)
+        for i, row in enumerate(rows):
+            n = row["input_ids"].numel()
+            input_ids[i, :n] = row["input_ids"]
+            labels[i, :n] = row["labels"]
+        return {"input_ids": input_ids, "labels": labels}
+
+
+def fit_bpe_tokenizer(text, vocab_size=BPE_VOCAB_SIZE):
+    """Pure byte-level BPE over the latin-1 decoded stream.
+
+    Design (recorded so the runs are reproducible): a ``models.BPE()`` with
+    NO pre-tokenizer and NO decoder, trained on the latin-1 decoded stream.
+    Latin-1 is a bijection between bytes and the characters U+0000..U+00FF,
+    so the model operates directly on byte values — one character per byte —
+    with no UTF-8 step anywhere. This matters: the GPT-2 ByteLevel
+    pre-tokenizer/decoder pair UTF-8-encodes its input, which DOUBLE-encodes
+    any byte >= 0x80 (a window byte 0xC3 becomes the two bytes 0xC3 0x83), so
+    the BPE arm would not see the same bytes as the other arms. Here it does,
+    byte for byte, and windows that split UTF-8 sequences round-trip exactly.
+
+    Byte recovery is explicit (``bpe_reconstruct``): concatenate each token's
+    characters and latin-1-encode. There is no decoder UTF-8 step, so an
+    arbitrary generated token sequence maps back to bytes without corruption.
+
+    The full latin-1 alphabet is prepended so every byte-level symbol any
+    window can produce is in the vocabulary: a window holding a byte that
+    never occurred in training would otherwise be silently dropped.
+    """
+    from tokenizers import Tokenizer, models, trainers
+
+    tokenizer = Tokenizer(models.BPE())
+    alphabet = "".join(chr(b) for b in range(256))
+    tokenizer.train_from_iterator([alphabet + text], trainers.BpeTrainer(
+        vocab_size=vocab_size, show_progress=False))
+    return tokenizer
+
+
+def bpe_reconstruct(tokenizer, ids):
+    """The original bytes a token-id sequence represents.
+
+    Each id maps to its token string; the string's characters are latin-1
+    (one character == one byte), so concatenating and latin-1-encoding
+    recovers the exact bytes. This is a pure bijection with no UTF-8 step, so
+    it is exact for any sequence the model could generate.
+    """
+    inverse = {v: k for k, v in tokenizer.get_vocab().items()}
+    return "".join(inverse[t] for t in ids).encode("latin-1")
+
+
+def load_c4_stream(parquet_path, rows):
+    """Pack the first ``rows`` C4 validation rows with the training convention."""
+    import pyarrow.parquet as pq
+
+    from pixel.data import pack_documents
+
+    parquet = pq.ParquetFile(parquet_path)
+    texts = []
+    for batch in parquet.iter_batches(batch_size=rows, columns=["text"]):
+        texts.extend(t for t in batch.column("text").to_pylist() if t)
+        if len(texts) >= rows:
+            break
+    if len(texts) < rows:
+        raise ValueError(f"C4 parquet has fewer than {rows} rows")
+    return pack_documents(texts[:rows])
+
+
+# ----------------------------------------------------------------- metrics
+
+
+@torch.no_grad()
+def heldout_bits_per_byte(model, arm, dataset, tokenizer=None, batch_size=4,
+                          max_windows=None):
+    """Bits per byte over held-out windows (batched, identical per arm).
+
+    Each arm is scored on its native shift convention: Pixel scores every
+    byte after the first pixel (3 bytes), Byte every byte after the first,
+    BPE every byte covered by tokens after the first. The scored-byte count
+    is exact per arm and recorded, so the normalization is honest.
+    """
+    model.eval()
+    collator = ParityCollator()
+    inverse = ({v: k for k, v in tokenizer.get_vocab().items()}
+               if arm == "bpe" else None)
+    total_nll = 0.0
+    total_bytes = 0
+    seen = 0
+    count = len(dataset) if max_windows is None else min(max_windows, len(dataset))
+    for start in range(0, count, batch_size):
+        rows = [dataset[i] for i in range(start, min(start + batch_size, count))]
+        batch = collator(rows)
+        if arm == "pixel":
+            outputs = model(pixel_values=batch["pixel_values"], labels=batch["labels"])
+            scored = (batch["labels"].shape[1] - 1) * 3 * len(rows)
+            total_nll += outputs.loss.item() * scored
+        else:
+            outputs = model(input_ids=batch["input_ids"], labels=batch["labels"])
+            targets = batch["labels"][:, 1:]
+            logits = outputs.logits[:, :-1].reshape(-1, outputs.logits.shape[-1]).float()
+            total_nll += F.cross_entropy(logits, targets.reshape(-1),
+                                         ignore_index=-100, reduction="sum").item()
+            if arm == "byte":
+                scored = (targets != -100).sum().item()
+            else:
+                # Bytes covered by scored tokens: every window is exactly
+                # block_bytes bytes and its tokens cover all of them, so the
+                # scored bytes are the window minus the bytes of its first
+                # token (context only, never scored). numel() would count
+                # tokens, not bytes.
+                scored = 0
+                for row in rows:
+                    first_id = row["input_ids"][0].item()
+                    first_span = len(inverse[first_id].encode("latin-1"))
+                    scored += dataset.block_bytes - first_span
+        total_bytes += scored
+        seen += len(rows)
+    return {"bpb": total_nll / max(total_bytes, 1) / math.log(2),
+            "windows": seen, "scored_bytes": total_bytes}
+
+
+@torch.no_grad()
+def suffix_accuracy(model, arm, dataset, tokenizer=None, batch_size=8,
+                    max_windows=None):
+    """Greedy six-byte suffix recovery on held-out windows.
+
+    Pixel: condition on all but the last two pixels, generate two pixels.
+    Byte: condition on all but the last six bytes, generate six.
+    BPE: condition on the tokens of all but the last six bytes, generate
+    eight tokens (each >= 1 byte, so >= 8 bytes), reconstruct the generated
+    bytes with ``bpe_reconstruct`` and compare the first six. BPE contexts are
+    variable-length, so this arm generates per window (batching would read pad
+    positions, not context ends). Reconstruction is a pure byte bijection with
+    no UTF-8 step, so a generated continuation is compared byte-for-byte and a
+    correct prediction is never rejected.
+    """
+    model.eval()
+    correct = 0
+    total = 0
+    count = len(dataset) if max_windows is None else min(max_windows, len(dataset))
+    inverse = ({v: k for k, v in tokenizer.get_vocab().items()}
+               if arm == "bpe" else None)
+    for start in range(0, count, batch_size):
+        indices = list(range(start, min(start + batch_size, count)))
+        rows = [dataset[i] for i in indices]
+        if arm == "pixel":
+            pixels = torch.stack([r["pixel_values"][:-2] for r in rows])
+            targets = torch.stack([r["pixel_values"][-2:] for r in rows])
+            generated = model.generate_pixels(pixels, max_new_pixels=2,
+                                              do_sample=False, top_k=0)
+            correct += int((generated[:, -2:] == targets).flatten(1).all(1).sum())
+        elif arm == "byte":
+            context = torch.stack([r["input_ids"][:-6] for r in rows])
+            targets = torch.stack([r["input_ids"][-6:] for r in rows])
+            generated = context
+            for _ in range(6):
+                prediction = model(input_ids=generated).logits[:, -1].argmax(-1, keepdim=True)
+                generated = torch.cat((generated, prediction), dim=1)
+            correct += int((generated[:, -6:] == targets).all(1).sum())
+        else:
+            for i in indices:
+                window = dataset.window_bytes(i)
+                target = window[-6:]
+                context_ids = tokenizer.encode(window[:-6].decode("latin-1")).ids
+                gen = list(context_ids)
+                for _ in range(8):
+                    batched = torch.tensor([gen], dtype=torch.long)
+                    prediction = model(input_ids=batched).logits[:, -1].argmax(-1).item()
+                    gen.append(prediction)
+                continuation = "".join(inverse[t] for t in gen[len(context_ids):])
+                correct += int(continuation.encode("latin-1")[:6] == target)
+        total += len(rows)
+    return {"suffix_correct": correct, "suffix_total": total,
+            "suffix_accuracy": correct / max(total, 1)}
+
+
+# ------------------------------------------------------------------- runs
+
+
+def build_datasets(args, tokenizer):
+    if not args.val_data and not args.no_eval:
+        raise SystemExit("--val_data is required unless --no_eval")
+    train_stream = Path(args.data).expanduser().read_bytes()
+    train = ByteWindowDataset(train_stream, args.block_bytes, args.arm, tokenizer)
+    val = None
+    c4 = None
+    if not args.no_eval:
+        val_stream = Path(args.val_data).expanduser().read_bytes()
+        val = ByteWindowDataset(val_stream, args.eval_block_bytes, args.arm, tokenizer)
+        if args.c4_rows and args.c4_path:
+            stream = load_c4_stream(args.c4_path, args.c4_rows)
+            c4 = ByteWindowDataset(stream, args.eval_block_bytes, args.arm, tokenizer)
+    return train, val, c4
+
+
+def evaluate(model, args, arm, val, c4, tokenizer):
+    """The shared held-out metric suite, identical for every arm."""
+    heldout = {}
+    if val is not None:
+        if arm == "bpe":
+            heldout["fineweb"] = heldout_bits_per_byte(
+                model, arm, val, tokenizer=tokenizer, max_windows=args.eval_windows)
+        else:
+            heldout["fineweb"] = heldout_bits_per_byte(
+                model, arm, val, max_windows=args.eval_windows)
+        heldout["suffix"] = suffix_accuracy(model, arm, val, tokenizer=tokenizer,
+                                            max_windows=args.eval_windows)
+    if c4 is not None:
+        if arm == "bpe":
+            heldout["c4"] = heldout_bits_per_byte(
+                model, arm, c4, tokenizer=tokenizer, max_windows=args.eval_windows)
+        else:
+            heldout["c4"] = heldout_bits_per_byte(
+                model, arm, c4, max_windows=args.eval_windows)
+    return heldout
+
+
+def train_arm(args, backbone):
+    """Train one arm end-to-end and write the results JSON."""
+    register_auto_classes()
+    install_memory_watchdog(floor_gib=args.mem_floor_gib)
+    set_seed(args.seed)
+
+    tokenizer = None
+    if args.arm == "bpe":
+        if not args.tokenizer:
+            raise SystemExit("the BPE arm needs --tokenizer (train it with "
+                             "--train-tokenizer first)")
+        from tokenizers import Tokenizer
+        tok_path = Path(args.tokenizer).expanduser()
+        if tok_path.is_dir():
+            tok_path = tok_path / "tokenizer.json"
+        tokenizer = Tokenizer.from_file(str(tok_path))
+
+    train, val, c4 = build_datasets(args, tokenizer)
+    print(f"arm={args.arm} seed={args.seed} train windows={len(train)} "
+          f"val windows={len(val) if val else 0} "
+          f"c4 windows={len(c4) if c4 else 0}", flush=True)
+
+    vocab = 256 if args.arm == "byte" else (
+        tokenizer.get_vocab_size() if tokenizer else BPE_VOCAB_SIZE)
+    target = pixel_param_count(**backbone)
+    intermediate = solve_intermediate(args.arm, vocab, backbone, target=target)
+    max_seq_len = args.block_bytes // 3 if args.arm == "pixel" else args.block_bytes
+    use_cuda = not args.cpu and torch.cuda.is_available()
+    dtype = torch.bfloat16 if use_cuda else torch.float32
+    model = make_model(args.arm, intermediate, vocab, backbone, max_seq_len,
+                       use_cuda, dtype)
+    count = sum(p.numel() for p in model.parameters())
+    pin = param_pin(count, target=target)
+    print(f"intermediate={intermediate} params={count:,} pin={pin}", flush=True)
+    if not pin["within_tolerance"]:
+        raise SystemExit(f"parameter pin violated: {pin}")
+
+    precision = resolve_precision(use_cuda)
+    kwargs = dict(
+        per_device_train_batch_size=args.batch_size,
+        per_device_eval_batch_size=args.batch_size,
+        max_steps=args.steps,
+        learning_rate=args.learning_rate,
+        weight_decay=args.weight_decay,
+        warmup_steps=args.warmup_steps,
+        gradient_accumulation_steps=args.grad_accum,
+        eval_strategy="no",
+        save_strategy="steps",
+        save_steps=max(args.steps // 4, 1),
+        save_total_limit=2,
+        logging_steps=10,
+        seed=args.seed,
+        use_cpu=args.cpu,
+        dataloader_pin_memory=use_cuda,
+        gradient_checkpointing=True,
+        report_to="none",
+        **precision,
+    )
+    if args.optimizer == "adamw_bnb_8bit" and use_cuda:
+        kwargs["optim"] = "adamw_bnb_8bit"
+    args_train = training_args(str(Path(args.output_dir).expanduser()), **kwargs)
+    trainer = PixelTrainer(model=model, args=args_train, train_dataset=train,
+                           data_collator=ParityCollator())
+    t0 = time.perf_counter()
+    trainer.train(resume_from_checkpoint=args.resume)
+    elapsed = time.perf_counter() - t0
+    out = Path(args.output_dir).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    trainer.save_model(str(out))
+
+    bytes_per_step = args.batch_size * args.grad_accum * args.block_bytes
+    seconds_per_step = elapsed / max(trainer.state.global_step, 1)
+    peak_gib = (torch.cuda.max_memory_allocated() / 2**30) if use_cuda else 0.0
+
+    heldout = evaluate(model, args, args.arm, val, c4, tokenizer) \
+        if not args.no_eval else {}
+
+    report = {
+        "arm": args.arm, "seed": args.seed, "steps": args.steps,
+        "parameters": count, "param_pin": pin,
+        "intermediate_size": intermediate, "vocab_size": vocab,
+        "block_bytes": args.block_bytes, "batch_size": args.batch_size,
+        "grad_accum": args.grad_accum,
+        "bytes_per_step": bytes_per_step,
+        "learning_rate": args.learning_rate, "weight_decay": args.weight_decay,
+        "warmup_steps": args.warmup_steps, "optimizer": args.optimizer,
+        "elapsed_seconds": elapsed, "seconds_per_step": seconds_per_step,
+        "bytes_per_second": bytes_per_step / max(seconds_per_step, 1e-9),
+        "peak_memory_gib": peak_gib,
+        "heldout": heldout,
+        "device": "cuda" if use_cuda else "cpu",
+        "python": platform.python_version(), "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "output_dir": str(out),
+    }
+    (out / "scale_parity_results.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\n")
+    print(json.dumps({k: report[k] for k in
+                      ("arm", "seed", "steps", "parameters", "seconds_per_step",
+                       "bytes_per_second", "peak_memory_gib")}), flush=True)
+    return report
+
+
+def eval_checkpoint(args, backbone):
+    """Load a finished checkpoint and run the shared metric suite (no training)."""
+    register_auto_classes()
+    out = Path(args.output_dir).expanduser()
+    tokenizer = None
+    if args.arm == "bpe":
+        from tokenizers import Tokenizer
+        tok_path = Path(args.tokenizer).expanduser()
+        if tok_path.is_dir():
+            tok_path = tok_path / "tokenizer.json"
+        tokenizer = Tokenizer.from_file(str(tok_path))
+    use_cuda = not args.cpu and torch.cuda.is_available()
+    dtype = torch.bfloat16 if use_cuda else torch.float32
+    if args.arm == "pixel":
+        from transformers import AutoModelForCausalLM
+        model = AutoModelForCausalLM.from_pretrained(str(out), dtype=dtype)
+    else:
+        model = ByteLM.from_pretrained(str(out), dtype=dtype)
+    if use_cuda:
+        model = model.to("cuda")
+    _, val, c4 = build_datasets(args, tokenizer)
+    heldout = evaluate(model, args, args.arm, val, c4, tokenizer)
+    report = {"arm": args.arm, "eval_only": True, "heldout": heldout,
+              "output_dir": str(out)}
+    (out / "scale_parity_eval.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\n")
+    print(json.dumps(report), flush=True)
+
+
+def train_tokenizer(args):
+    """Train the byte-level BPE tokenizer on the recorded subset only."""
+    stream = Path(args.data).expanduser().read_bytes()
+    text = stream.decode("latin-1")
+    t0 = time.perf_counter()
+    tokenizer = fit_bpe_tokenizer(text, vocab_size=args.bpe_vocab)
+    out = Path(args.output_dir).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    tokenizer.save(str(out / "tokenizer.json"))
+    meta = {"vocab_size": tokenizer.get_vocab_size(), "requested": args.bpe_vocab,
+            "trained_on": str(Path(args.data).expanduser()),
+            "train_bytes": len(stream), "seconds": time.perf_counter() - t0,
+            "command": ("scale_parity.py --train-tokenizer "
+                        f"--data {args.data} --bpe_vocab {args.bpe_vocab} "
+                        f"--output_dir {args.output_dir}")}
+    (out / "tokenizer_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(json.dumps(meta), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--arm", choices=ARMS, default="pixel")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--steps", type=int, default=2000)
+    parser.add_argument("--data", required=True, help="recorded train stream (.bin)")
+    parser.add_argument("--val_data", default=None, help="recorded val stream (.bin)")
+    parser.add_argument("--tokenizer", default=None,
+                        help="BPE tokenizer dir (required for --arm bpe)")
+    parser.add_argument("--train-tokenizer", action="store_true",
+                        help="train the BPE tokenizer on --data and exit")
+    parser.add_argument("--bpe_vocab", type=int, default=BPE_VOCAB_SIZE)
+    parser.add_argument("--c4_path", default=None,
+                        help="C4 validation parquet (enables the C4 metric)")
+    parser.add_argument("--c4_rows", type=int, default=DEFAULT_C4_ROWS,
+                        help="recorded row indices 0..c4_rows-1")
+    parser.add_argument("--block_bytes", type=int, default=DEFAULT_BLOCK_BYTES)
+    parser.add_argument("--eval_block_bytes", type=int,
+                        default=DEFAULT_EVAL_BLOCK_BYTES)
+    parser.add_argument("--eval_windows", type=int, default=None,
+                        help="cap held-out windows (default: all available)")
+    parser.add_argument("--no_eval", action="store_true")
+    parser.add_argument("--eval_only", action="store_true",
+                        help="evaluate the checkpoint in --output_dir without training")
+    parser.add_argument("--batch_size", type=int, default=2)
+    parser.add_argument("--grad_accum", type=int, default=4)
+    parser.add_argument("--learning_rate", type=float, default=3e-4)
+    parser.add_argument("--weight_decay", type=float, default=0.01)
+    parser.add_argument("--warmup_steps", type=int, default=100)
+    parser.add_argument("--optimizer", default="adamw_bnb_8bit",
+                        choices=["adamw_bnb_8bit", "adafactor"])
+    parser.add_argument("--hidden_size", type=int, default=DEFAULT_BACKBONE["hidden_size"])
+    parser.add_argument("--layers", type=int, default=DEFAULT_BACKBONE["num_hidden_layers"])
+    parser.add_argument("--heads", type=int, default=DEFAULT_BACKBONE["num_attention_heads"])
+    parser.add_argument("--kv_heads", type=int, default=DEFAULT_BACKBONE["num_key_value_heads"])
+    parser.add_argument("--resume", default=None)
+    parser.add_argument("--cpu", action="store_true")
+    parser.add_argument("--mem_floor_gib", type=float, default=4.0)
+    parser.add_argument("--output_dir", required=True)
+    args = parser.parse_args()
+
+    backbone = dict(hidden_size=args.hidden_size, num_hidden_layers=args.layers,
+                    num_attention_heads=args.heads, num_key_value_heads=args.kv_heads)
+
+    if args.train_tokenizer:
+        train_tokenizer(args)
+        return
+    if args.arm == "bpe" and not args.tokenizer:
+        parser.error("--arm bpe requires --tokenizer")
+    if args.eval_only:
+        eval_checkpoint(args, backbone)
+        return
+    if args.steps < 1:
+        parser.error("--steps must be >= 1")
+    train_arm(args, backbone)
+
+
+if __name__ == "__main__":
+    main()

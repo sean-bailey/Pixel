@@ -1108,6 +1108,21 @@ pixel s42 checkpoint is recovered via `--eval_only` (no retraining); the
 launcher is now resumable (skips runs whose output dir already holds
 results/eval JSON) and S2 relaunches with the remaining runs.
 
+**Pixel s42 recovered; S2 relaunched 2026-12-24 11:57 EST.** The completed
+checkpoint was re-evaluated via `--eval_only` (validating the fix on real
+data): FineWeb-Edu val **2.604 bits/byte** (629 windows, 964,257 scored
+bytes), C4 val **2.748 bits/byte** (1,483 windows, 2,273,439 scored bytes),
+greedy six-byte suffix accuracy **4.29%** (27/629). Cross-check: 2.604
+bits/byte = 1.803 nats/byte ≈ Stage A's 1.826 nats/byte held-out at the
+same 2,000-step config — the harness reproduces the Stage A scale. Training
+stats for this run come from the failed attempt (06:18:42 start,
+checkpoint-2000 at 11:37, ~9.4–9.7 s/it steady per tqdm); its metrics live
+in `s2-pixel-s42/scale_parity_eval.json` (eval-only schema: arm, eval_only,
+heldout, output_dir). Relaunch: the launcher logged `SKIP arm=pixel seed=42`
+(results present) and started the remaining 5 runs (pixel s43 at 11:57,
+then byte ×2, bpe ×2); projected ≈ 43.4 h remaining (≈ Dec 26 morning EST).
+Cumulative Spark budget ≈ 64 h of the ~4-day (96 h) allowance incl. S3.
+
 **Phase S3 — wall-clock-matched (PENDING).** 3 arms × 1 seed at equal wall
 clock (~4 h), steps adjusted per S1 s/step: pixel ≈ 1,148 steps, byte ≈
 506, bpe ≈ 1,390 (warmup 5% each). Byte gets FEWER steps, not more (the

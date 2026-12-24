@@ -1042,29 +1042,52 @@ Artifacts: `~/pixel-data/bpe-32k/tokenizer.json` (2.3 MB) +
 committed to the repo at `experiments/tokenizers/bpe-32k/` for
 reproducibility (command recorded in meta, not just on disk).
 
-**Phase S1 — calibration (RUNNING, launched 2026-12-24T02:26 EST).**
+**Phase S1 — calibration (DONE 2026-12-24, 02:26–05:23 EST, all arms rc=0).**
 200 steps × {pixel, byte, bpe}, sequential, `--no_eval`, unit
 `s1-calibration` (`~/pixel-runs/launch_s1.sh`), logs
-`~/pixel-runs/scale-parity/`. Purpose: measure s/step + peak memory per arm
-to (a) gate stability (initial loss ≈ ln(256)≈5.55, must drop <5.0 within
-~100 steps) and (b) project the byte-arm 2,000-step wall clock against the
-≤7 h/run budget cap. Pixel arm started clean: param pin exact
-(6,984,848,128, deviation 0.0), 9.4–10.0 s/it (matches the Stage A 9.86
-s/step baseline). Results table to be filled in on completion.
+`~/pixel-runs/scale-parity/`. Spark test suite re-run after S1 (GPU free):
+165 passed, 1 skipped — green incl. the C4-pack test.
+
+| arm | params | pin dev. | interm. | s/step¹ | peak mem | bytes/s | loss @10 | @100 | @200 |
+|-----|--------|----------|---------|---------|----------|---------|----------|------|------|
+| pixel | 6,984,848,128 | 0.0 | 14336 | 12.54 | 40.4 GiB | 1,959 | 4.81 | 3.02 | 2.63 |
+| byte  | 6,984,830,976 | −2.5e-6 | 14344 | 28.44 | 42.4 GiB |   864 | 4.99 | 2.70 | 1.99 |
+| bpe   | 6,984,568,832 | −4.0e-5 | 13682 | 10.36 | 42.1 GiB | 2,373 | 11.19 | 9.20 | 8.96 |
+
+¹ includes the 4 checkpoint saves (same cadence as a 2,000-step S2 run, so
+projections below are fair). Elapsed: pixel 2,509 s, byte 5,687 s, bpe 2,072 s.
+All param pins within ±0.5% (pixel exact). Pixel steady-state ~9.9 s/it
+matches the Stage A 9.86 s/step baseline.
+
+**Loss gate.** Pixel/byte report nats/byte (uniform prior ln 256 ≈ 5.55):
+both < 5.0 by step 10 — PASS per the §12.5 gate. BPE loss is per-token over
+the 32k vocab (uniform prior ln 32000 ≈ 10.37), so the byte-scale "<5.0"
+threshold is inapplicable to it; BPE drops below its own uniform prior by
+step 50 (9.52) and decreases monotonically to 8.96 @ step 200 ≈ 1.88
+nats/byte at ~4.8 bytes/token — the best per-byte of the three arms at 200
+steps. No NaN/divergence; gate judged PASS on the arm-appropriate criterion
+(documented deviation from the literal byte-scale wording).
+
+**Byte-arm projection (S2 budget decision).** Byte/pixel per-step ratio =
+2.27× (below the ~3× prior estimate). 2,000-step S2 (8 windows/step, + ~5
+min final eval): pixel ≈ 7.0 h (at the cap), byte ≈ 15.9 h (2.3× the ≤7 h
+cap), bpe ≈ 5.8 h. 750 steps: pixel 2.6 h, byte 6.0 h, bpe 2.2 h. 2,000
+steps at 3 windows/step (≈ ×3/8 per step, estimated): pixel 2.6 h, byte
+5.9 h, bpe 2.2 h. Options (a)/(b)/(c) presented to the user with these
+numbers; S2 not launched without the decision.
 
 **Phase S2 — steps-matched main comparison (PENDING budget decision).**
-3 arms × 2 seeds (42, 43) × 2,000 steps. The byte arm is projected to
-exceed the ≤7 h/run cap at 2,000 steps (~3× the pixel per-step cost, since
-byte uses 1 position/byte vs pixel's 3 bytes/position → ~3× FFN+attention
-work). Options to surface to the user once S1 s/step is measured: (a) allow
-byte S2 runs to exceed 7 h (total budget still fits); (b) cut S2 to ~750
-steps for all arms (byte fits 7 h, keeps 8 windows/step); (c) cut S2 to
-3 windows/step for all arms (keeps 2,000 steps, smaller effective batch).
-GOAL's "stop and report rather than exceed" requires the user's decision
-before S2 launches.
+3 arms × 2 seeds (42, 43). `~/pixel-runs/launch_s2.sh` (updated: derives
+warmup as max(20, 5% of STEPS) — 2000→100, 750→38 — so a reduced-step run
+keeps S2's 5% warmup ratio; `WARMUP_STEPS` overrides). Knobs: `STEPS`
+(default 2000), `BATCH_SIZE`/`GRAD_ACCUM` (default 2/4 = 8 windows/step =
+24,576 bytes/step). GOAL's "stop and report rather than exceed" requires
+the user's decision before S2 launches.
 
 **Phase S3 — wall-clock-matched (PENDING).** 3 arms × 1 seed at equal wall
-clock (~4 h), steps adjusted per S1 s/step.
+clock (~4 h), steps adjusted per S1 s/step: pixel ≈ 1,148 steps, byte ≈
+506, bpe ≈ 1,390 (warmup 5% each). Byte gets FEWER steps, not more (the
+GOAL wording "(higher)" is an error; noted above and in the launcher).
 
 **Phase S4 — verdict (PENDING).** Results tables, dual-matched comparison,
 FineWeb-Edu + C4 val bits/byte per arm, per-arm generation samples (3

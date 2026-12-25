@@ -1123,6 +1123,26 @@ heldout, output_dir). Relaunch: the launcher logged `SKIP arm=pixel seed=42`
 then byte ×2, bpe ×2); projected ≈ 43.4 h remaining (≈ Dec 26 morning EST).
 Cumulative Spark budget ≈ 64 h of the ~4-day (96 h) allowance incl. S3.
 
+**S2 results (filled in as runs complete; all 2,000 steps, 8 windows/step,
+24,576 bytes/step).**
+
+| run | status (EST) | s/step | peak GiB | FineWeb bpb | C4 bpb | suffix |
+|-----|--------------|--------|----------|-------------|--------|--------|
+| pixel s42 | done (recovered eval-only) | ~9.55¹ | 40.4 | 2.604 | 2.748 | 4.29% (27/629) |
+| pixel s43 | done 17:24 Dec 24 | 9.57 | 40.4 | 2.592 | 2.736 | 3.34% (21/629) |
+| byte s42 | running 21:42 Dec 24 (step 601/2000, 25.4 s/it) | — | — | — | — | — |
+| byte s43 | pending | | | | | |
+| bpe s42 | pending | | | | | |
+| bpe s43 | pending | | | | | |
+
+¹ from the failed attempt's logs (06:18:42→11:37 checkpoint-2000); metrics
+via `--eval_only`. Pixel seed spread is tight: FineWeb 2.604/2.592, C4
+2.748/2.736 bpb; suffix 27 vs 21 correct of 629. pixel s43 ran the fixed
+eval path end-to-end (rc=0) — the device fix validated in production.
+byte s42 loss gate passed (4.99 @ step 10, monotone descent to 1.81 @ 500).
+Projected S2 completion ≈ Dec 26 07:00–08:00 EST (byte s42 ~07:35 Dec 25,
+byte s43 ~14.1 h, bpe ×2 ~4.5 h each).
+
 **Phase S3 — wall-clock-matched (PENDING).** 3 arms × 1 seed at equal wall
 clock (~4 h), steps adjusted per S1 s/step: pixel ≈ 1,148 steps, byte ≈
 506, bpe ≈ 1,390 (warmup 5% each). Byte gets FEWER steps, not more (the

@@ -1188,6 +1188,16 @@ matching wall clock. Projected S3 completion ≈ 20:45 EST Dec 26 (each run
 ~4.0 h train + ~9 min held-out eval). Spark verified clear before launch
 (GPU 1%, no training processes, s2-parity inactive).
 
+Honesty note: `experiments/scale_parity.py` was updated on Spark at ~08:14
+EST Dec 26 (mid-S3) to add the S4 `--sample` mode (commit `4e62ee2`; test
+suite re-run green on Spark, 172 passed). The change is additive for the
+training path (new CLI mode; `--data` made optional with explicit
+validation — the launcher always passes it). pixel s42 ran with the
+pre-update file; byte s42 and bpe s42 will run with the post-update file.
+The training code path is identical either way, so the S3 comparison
+remains valid. First S3 datapoint: pixel at 9.29 s/it at step 75 (slightly
+faster than the S2 rate of 9.57 — the run will finish a touch early).
+
 **Phase S4 — verdict (PENDING).** Results tables, dual-matched comparison,
 FineWeb-Edu + C4 val bits/byte per arm, per-arm generation samples (3
 prompts each, greedy), verdict paragraph with confidence limits (2 seeds,

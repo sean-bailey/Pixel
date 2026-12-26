@@ -1130,18 +1130,26 @@ Cumulative Spark budget ≈ 64 h of the ~4-day (96 h) allowance incl. S3.
 |-----|--------------|--------|----------|-------------|--------|--------|
 | pixel s42 | done (recovered eval-only) | ~9.55¹ | 40.4 | 2.604 | 2.748 | 4.29% (27/629) |
 | pixel s43 | done 17:24 Dec 24 | 9.57 | 40.4 | 2.592 | 2.736 | 3.34% (21/629) |
-| byte s42 | running 21:42 Dec 24 (step 601/2000, 25.4 s/it) | — | — | — | — | — |
-| byte s43 | pending | | | | | |
-| bpe s42 | pending | | | | | |
-| bpe s43 | pending | | | | | |
+| byte s42 | done 08:22 Dec 25 (14.3 h) | 25.73 | 42.4 | 2.020 | 2.160 | 5.41% (34/629) |
+| byte s43 | running 19:15 Dec 25 (step 1518/2000, 25.5 s/it) | — | — | — | — | — |
+| bpe s42 | pending (ETA ~03:15 Dec 26) | | | | | |
+| bpe s43 | pending (ETA ~07:45 Dec 26) | | | | | |
 
 ¹ from the failed attempt's logs (06:18:42→11:37 checkpoint-2000); metrics
 via `--eval_only`. Pixel seed spread is tight: FineWeb 2.604/2.592, C4
 2.748/2.736 bpb; suffix 27 vs 21 correct of 629. pixel s43 ran the fixed
 eval path end-to-end (rc=0) — the device fix validated in production.
-byte s42 loss gate passed (4.99 @ step 10, monotone descent to 1.81 @ 500).
-Projected S2 completion ≈ Dec 26 07:00–08:00 EST (byte s42 ~07:35 Dec 25,
-byte s43 ~14.1 h, bpe ×2 ~4.5 h each).
+byte s42 loss gate passed (4.99 @ step 10, monotone descent to 1.81 @ 500);
+its 2,000-step run took 14.3 h, within the user-approved cap exception.
+
+Interim observation (not a verdict — arms are far from convergence, BPE and
+S3 pending): at 2,000 steps the byte arm leads pixel on both held-out sets
+(FineWeb 2.020 vs 2.592–2.604; C4 2.160 vs 2.736–2.748 bits/byte, a ~0.58
+gap) and on suffix accuracy (5.41% vs 3.34–4.29%). The dual-matched design
+(S3 wall-clock, where byte gets ~506 steps vs pixel's ~1,148) and the BPE
+arm complete the picture; a byte win at equal steps would be a measured
+negative verdict for Pixel, which the GOAL counts as success.
+Projected S2 completion ≈ Dec 26 07:45 EST.
 
 **Phase S3 — wall-clock-matched (PENDING).** 3 arms × 1 seed at equal wall
 clock (~4 h), steps adjusted per S1 s/step: pixel ≈ 1,148 steps, byte ≈

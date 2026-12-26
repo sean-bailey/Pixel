@@ -1131,9 +1131,9 @@ Cumulative Spark budget ≈ 64 h of the ~4-day (96 h) allowance incl. S3.
 | pixel s42 | done (recovered eval-only) | ~9.55¹ | 40.4 | 2.604 | 2.748 | 4.29% (27/629) |
 | pixel s43 | done 17:24 Dec 24 | 9.57 | 40.4 | 2.592 | 2.736 | 3.34% (21/629) |
 | byte s42 | done 08:22 Dec 25 (14.3 h) | 25.73 | 42.4 | 2.020 | 2.160 | 5.41% (34/629) |
-| byte s43 | running 19:15 Dec 25 (step 1518/2000, 25.5 s/it) | — | — | — | — | — |
-| bpe s42 | pending (ETA ~03:15 Dec 26) | | | | | |
-| bpe s43 | pending (ETA ~07:45 Dec 26) | | | | | |
+| byte s43 | done 23:21 Dec 25 (15.0 h wall) | 25.79 | 42.4 | 2.051 | 2.188 | 4.93% (31/629) |
+| bpe s42 | done 03:37 Dec 26 (4.3 h wall) | 7.22 | 42.8 | 2.318 | 2.479 | 0.00% (0/629) |
+| bpe s43 | done 07:52 Dec 26 (4.3 h wall) | 7.21 | 42.4 | 2.309 | 2.477 | 0.16% (1/629) |
 
 ¹ from the failed attempt's logs (06:18:42→11:37 checkpoint-2000); metrics
 via `--eval_only`. Pixel seed spread is tight: FineWeb 2.604/2.592, C4
@@ -1142,19 +1142,51 @@ eval path end-to-end (rc=0) — the device fix validated in production.
 byte s42 loss gate passed (4.99 @ step 10, monotone descent to 1.81 @ 500);
 its 2,000-step run took 14.3 h, within the user-approved cap exception.
 
-Interim observation (not a verdict — arms are far from convergence, BPE and
-S3 pending): at 2,000 steps the byte arm leads pixel on both held-out sets
-(FineWeb 2.020 vs 2.592–2.604; C4 2.160 vs 2.736–2.748 bits/byte, a ~0.58
-gap) and on suffix accuracy (5.41% vs 3.34–4.29%). The dual-matched design
-(S3 wall-clock, where byte gets ~506 steps vs pixel's ~1,148) and the BPE
-arm complete the picture; a byte win at equal steps would be a measured
-negative verdict for Pixel, which the GOAL counts as success.
-Projected S2 completion ≈ Dec 26 07:45 EST.
+**S2 COMPLETE 07:52 EST Dec 26 — all six runs rc=0** (ALL DONE line in
+`s2-summary.log`; 49.5 Spark-hours incl. the failed pixel s42 attempt).
+Parameter pins all within ±0.5%: pixel deviation 0.0, byte −2.5e-6,
+bpe −4.0e-5.
 
-**Phase S3 — wall-clock-matched (PENDING).** 3 arms × 1 seed at equal wall
-clock (~4 h), steps adjusted per S1 s/step: pixel ≈ 1,148 steps, byte ≈
-506, bpe ≈ 1,390 (warmup 5% each). Byte gets FEWER steps, not more (the
-GOAL wording "(higher)" is an error; noted above and in the launcher).
+Steps-matched ranking (mean of two seeds, bits/byte, lower = better):
+**byte 2.036 FineWeb / 2.174 C4 > bpe 2.313 / 2.478 > pixel 2.598 / 2.742.**
+Byte leads pixel by ~0.56 bpb on FineWeb and ~0.57 on C4; seed spread within
+each arm is ≤0.031 bpb — far smaller than the cross-arm gaps, so the ranking
+is robust to seed noise. Suffix accuracy: byte 5.41/4.93%, pixel 4.29/3.34%,
+bpe 0.00/0.16%.
+
+BPE suffix anomaly investigated (0.00%/0.16% vs 3–5% for the others):
+**genuine, not a metric bug.** An 8-window diagnostic on s2-bpe-s42 showed
+greedy generation degenerates into repetition loops ("and in and in",
+"Sama Sama", "S-S-S-S") so the first generated token is never a byte-exact
+prefix of the 6-byte target; the byte-exact reconstruction path itself is
+verified correct. Interpretation: at 2,000 steps BPE has better *loss* than
+pixel but worse *greedy coherence* — recorded as a real finding, not
+discarded.
+
+Per the GOAL, byte winning the steps-matched comparison is a measured
+negative verdict for Pixel at this scale; S3 (wall-clock-matched) and S4
+complete the dual-matched picture before any verdict is declared.
+
+**Phase S3 — wall-clock-matched (LAUNCHED 08:05 EST Dec 26, unit
+`s3-parity`).** 3 arms × 1 seed (42) at equal wall clock, target 14,400 s
+(4 h) each. Step counts derived from the **S2 2,000-step rates**, not S1's
+200-step rates: S1 over-weights checkpoint-save overhead (4 saves in 200
+steps), which would give unequal actual durations (pixel ~3.2 h, byte
+~3.8 h, bpe ~2.9 h). S2 rates amortize the same 4 saves over 10× more steps:
+
+| arm | s/step (S2) | steps | warmup (5%) | projected train time |
+|-----|-------------|-------|-------------|----------------------|
+| pixel | 9.568 (s43) | 1,505 | 75 | ~4.00 h |
+| byte | 25.732 (s42) | 560 | 28 | ~4.00 h |
+| bpe | 7.218 (s42) | 1,995 | 100 | ~4.00 h |
+
+(pixel s/step taken from s2-pixel-s43 because s2-pixel-s42 has no results
+JSON — that run was recovered via `--eval_only`.) Byte gets FEWER steps, not
+more (the GOAL wording "(higher)" is an error; noted in the launcher too):
+with equal time, the fast arm gets more updates — that is the point of
+matching wall clock. Projected S3 completion ≈ 20:45 EST Dec 26 (each run
+~4.0 h train + ~9 min held-out eval). Spark verified clear before launch
+(GPU 1%, no training processes, s2-parity inactive).
 
 **Phase S4 — verdict (PENDING).** Results tables, dual-matched comparison,
 FineWeb-Edu + C4 val bits/byte per arm, per-arm generation samples (3

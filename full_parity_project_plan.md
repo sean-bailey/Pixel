@@ -1203,7 +1203,7 @@ faster than the S2 rate of 9.57 — the run will finish a touch early).
 | run | status (EST) | steps | s/step | wall (train) | peak GiB | FineWeb bpb | C4 bpb | suffix |
 |-----|--------------|-------|--------|--------------|----------|-------------|--------|--------|
 | pixel s42 | done 12:19 Dec 26 | 1,505 | 9.78 | 4.09 h | 40.4 | 2.759 | 2.899 | 2.54% (16/629) |
-| byte s42 | done 17:0x Dec 26 | 560 | 26.37 | 4.10 h | 42.4 | 2.589 | 2.735 | 1.11% (7/629) |
+| byte s42 | done by 17:07 Dec 26 | 560 | 26.37 | 4.10 h | 42.4 | 2.589 | 2.735 | 1.11% (7/629) |
 | bpe s42 | running 17:16 Dec 26 (step 87/1995, 7.2 s/it) | 1,995 | — | — | — | — | — | — |
 
 Wall-clock reading so far (seed 42): at ~4 h each, **byte still leads pixel on
@@ -1213,6 +1213,37 @@ gap is far smaller than the steps-matched ~0.56 bpb, because byte only gets
 metric **flips to pixel's favor** (2.54% vs 1.11%) — with a single seed that
 flip is not yet resolvable (16 vs 7 correct of 629), which is why the second
 seed (S3 s43) is being added. BPE's wall-clock run completes the trio.
+
+**Round-out additions (user lifted the budget cap ~17:05 EST Dec 26:
+"don't worry about the budget … round this out to get good data for our
+report").** Three additions, all staged and launched as one overnight chain
+(Spark unit `after-s3`, started 17:35 EST Dec 26; Mac watcher polls every
+5 min):
+
+1. **S3 seed 43** (wall-clock trio, second seed) — settles whether the
+   pixel-favoring suffix flip at equal time is real. `launch_s3_r2.sh`
+   (resumable skip-if-results; the original `launch_s3.sh` was left
+   untouched while its unit was still running). Same step counts/warmups as
+   seed 42 (1,505 / 560 / 1,995; warmup 75 / 28 / 100), same S2-rate
+   derivation.
+2. **RGB scaling probe** (optional, GOAL S4): pixel arm at **1B / 3.44B /
+   8B, equal steps (2,000, seed 42, warmup 100)** — the 8B point reuses
+   s2-pixel-s42 (held-out metrics recovered via `--eval_only`). New configs:
+   1B = 2048/16/16/8, intermediate 8097 → **999,992,064 params** (-0.00%
+   vs 1e9); 3.44B = 3072/28/24/6, intermediate 10752 → **3,439,255,296
+   params** (the pinned §9.1 fallback config). Harness support: additive
+   `--intermediate` override + `resolve_intermediate_and_target()` (commit
+   `032853d`) — default parity path unchanged; with the override the pin
+   targets the model's OWN declared count (deviation 0). 3 new arithmetic
+   tests; Mac suite 173 passed/3 skipped, Spark 175 passed/1 skipped; CPU
+   smoke run (2 steps, override) verified the wiring end-to-end.
+3. **S4 completion**: core samples (s2/s3 s42) → s43 + probe samples →
+   NAS archive (archiver extended to s3-s43 and probe runs; manifest falls
+   back to the eval JSON for s2-pixel-s42, which has no results JSON).
+
+Chain order: wait for `s3-parity` → verify bpe s42 results → `sample_s4.sh`
+→ S3 s43 (fatal on failure) → probe (non-fatal, optional) → `sample_s4b.sh`
+→ `archive_scale_parity.sh`. Projected completion ≈ 17:00–19:00 EST Dec 27.
 
 **Phase S4 — verdict (PENDING).** Results tables, dual-matched comparison,
 FineWeb-Edu + C4 val bits/byte per arm, per-arm generation samples (3

@@ -27,6 +27,7 @@ from experiments.scale_parity import (  # noqa: E402
     BPE_VOCAB_SIZE,
     DEFAULT_BACKBONE,
     PIXEL_TARGET_PARAMS,
+    SAMPLE_PROMPTS,
     ByteLM,
     ByteWindowDataset,
     ParityCollator,
@@ -41,6 +42,7 @@ from experiments.scale_parity import (  # noqa: E402
     pixel_param_count,
     solve_intermediate,
     suffix_accuracy,
+    sample_generations,
 )
 from pixel.data import pack_documents  # noqa: E402
 from pixel.modeling_pixel import PixelBlock  # noqa: E402
@@ -304,6 +306,77 @@ def test_eval_moves_cpu_batches_to_cuda_model():
         assert suffix["suffix_total"] == len(dataset)
 
 
+# ---------------------------------------------------------------- sampling
+
+
+def test_sample_generations_byte_arm_exact_bytes():
+    """Byte arm: the greedy continuation is exactly max_new_bytes raw bytes."""
+    model = ByteLM(_small_config(256))
+    model.eval()
+    prompt = b"the cat sat on the mat. "
+    samples = sample_generations(model, "byte", prompts=[prompt],
+                                 context_bytes=64, max_new_bytes=12)
+    assert len(samples) == 1
+    assert samples[0]["prompt"] == prompt.decode("latin-1")
+    assert samples[0]["continuation_bytes"] == 12
+    # latin-1 is a bijection, so the decoded text re-encodes to the same bytes.
+    assert len(samples[0]["continuation"].encode("latin-1")) == 12
+
+
+def test_sample_generations_greedy_is_deterministic():
+    """Greedy sampling is deterministic: two calls give identical bytes."""
+    model = ByteLM(_small_config(256))
+    model.eval()
+    first = sample_generations(model, "byte", prompts=[b"hello world"],
+                               max_new_bytes=8)[0]["continuation"]
+    second = sample_generations(model, "byte", prompts=[b"hello world"],
+                                max_new_bytes=8)[0]["continuation"]
+    assert first == second
+
+
+def test_sample_generations_bpe_arm_reconstructs_bytes():
+    """BPE arm: the continuation is valid latin-1 bytes within the cap."""
+    tokenizer = fit_bpe_tokenizer(_tiny_stream().decode("latin-1"), vocab_size=300)
+    model = ByteLM(_small_config(tokenizer.get_vocab_size()))
+    model.eval()
+    samples = sample_generations(model, "bpe", prompts=[b"the cat sat"],
+                                 tokenizer=tokenizer, context_bytes=64,
+                                 max_new_bytes=16)
+    continuation = samples[0]["continuation"].encode("latin-1")
+    assert 0 < len(continuation) <= 16
+    assert samples[0]["continuation_bytes"] == len(continuation)
+
+
+def test_sample_generations_pixel_arm_generates_pixels():
+    """Pixel arm: greedy pixel generation returns whole-pixel bytes.
+
+    Cross-checked against the model's own greedy generation so a dtype
+    regression (int64 tobytes() emits 8 bytes per element) cannot pass on a
+    coincidental byte count: the sample must equal the uint8 bytes of the
+    model's 3 new pixels exactly.
+    """
+    from pixel import PixelConfig, PixelForCausalLM
+    config = PixelConfig(hidden_size=64, num_hidden_layers=2, num_attention_heads=4,
+                         num_key_value_heads=2, intermediate_size=128,
+                         max_position_embeddings=64)
+    model = PixelForCausalLM(config)
+    model.eval()
+    prompt = b"the cat sat on the mat"  # 23 bytes -> 21 usable = 7 pixels
+    samples = sample_generations(model, "pixel", prompts=[prompt],
+                                 context_bytes=64, max_new_bytes=9)
+    assert samples[0]["continuation_bytes"] == 9
+    pixels = torch.tensor(list(prompt[:21]), dtype=torch.uint8).reshape(1, -1, 3).float()
+    direct = model.generate_pixels(pixels, max_new_pixels=3, do_sample=False, top_k=0)
+    expected = direct[0, pixels.shape[1]:].to(torch.uint8).cpu().numpy().tobytes()
+    assert samples[0]["continuation"].encode("latin-1") == expected
+
+
+def test_sample_prompts_are_identical_for_every_arm():
+    """The S4 report uses ONE fixed prompt set for all three arms (fairness)."""
+    assert len(SAMPLE_PROMPTS) == 3
+    assert all(isinstance(p, bytes) and p for p in SAMPLE_PROMPTS)
+
+
 # ---------------------------------------------------------------- tokenizer
 
 
@@ -412,3 +485,42 @@ def test_scale_parity_cli_smoke_cpu(tmp_path):
     assert eval_report["arm"] == "byte"
     assert eval_report["eval_only"] is True
     assert eval_report["heldout"]["fineweb"]["bpb"] > 0
+
+
+def test_scale_parity_cli_sample_cpu(tmp_path):
+    """End-to-end CPU smoke: --sample writes greedy samples for a checkpoint.
+
+    Also proves --sample works WITHOUT --data (sampling needs no datasets),
+    which is how the S4 report samples the finished run checkpoints."""
+    stream = _tiny_stream() * 40
+    data = tmp_path / "train.bin"
+    data.write_bytes(stream)
+    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    out = tmp_path / "smoke-byte"
+    train_cmd = [sys.executable, str(ROOT / "experiments" / "scale_parity.py"),
+                  "--data", str(data), "--val_data", str(data),
+                  "--block_bytes", "12", "--eval_block_bytes", "12",
+                  "--batch_size", "2", "--grad_accum", "1", "--steps", "2",
+                  "--arm", "byte", "--hidden_size", "64", "--layers", "2",
+                  "--heads", "4", "--kv_heads", "2", "--cpu",
+                  "--mem_floor_gib", "0", "--eval_windows", "2", "--c4_rows", "0",
+                  "--output_dir", str(out)]
+    proc = subprocess.run(train_cmd, cwd=ROOT, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, timeout=900)
+    assert proc.returncode == 0, proc.stdout
+    sample_cmd = [sys.executable, str(ROOT / "experiments" / "scale_parity.py"),
+                  "--arm", "byte", "--sample", "--cpu",
+                  "--sample_context_bytes", "12", "--sample_max_bytes", "16",
+                  "--output_dir", str(out)]
+    proc = subprocess.run(sample_cmd, cwd=ROOT, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, timeout=900)
+    assert proc.returncode == 0, proc.stdout
+    report = json.loads((out / "scale_parity_samples.json").read_text())
+    assert report["arm"] == "byte"
+    assert report["samples"] is True
+    assert len(report["prompts"]) == len(SAMPLE_PROMPTS)
+    for sample in report["prompts"]:
+        assert sample["continuation_bytes"] <= 16
+        assert sample["prompt"]  # nonempty prompt echoed back

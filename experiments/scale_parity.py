@@ -85,6 +85,14 @@ BPE_VOCAB_SIZE = 32_000
 DEFAULT_BLOCK_BYTES = 3072        # = 1024 pixels, the Stage A block size
 DEFAULT_EVAL_BLOCK_BYTES = 1536   # = 512 pixels; 629 windows over the 0.97 MB val split
 DEFAULT_C4_ROWS = 1024
+# Fixed S4 report prompts: ONE set, identical for every arm, greedy
+# continuation (plan §10.2). Chosen to span expository web text, a
+# structured recipe, and code — the recorded corpus covers all three.
+SAMPLE_PROMPTS = [
+    b"The theory of evolution by natural selection states that ",
+    b"The following is a recipe for chocolate chip cookies:\n\nIngredients",
+    b"def fibonacci(n):\n    ",
+]
 # Backbone shared by all arms (plan §9.1 GOAL config).
 DEFAULT_BACKBONE = dict(hidden_size=4096, num_hidden_layers=32,
                         num_attention_heads=32, num_key_value_heads=8)
@@ -502,6 +510,70 @@ def suffix_accuracy(model, arm, dataset, tokenizer=None, batch_size=8,
             "suffix_accuracy": correct / max(total, 1)}
 
 
+@torch.no_grad()
+def sample_generations(model, arm, prompts=None, tokenizer=None,
+                       context_bytes=384, max_new_bytes=96):
+    """Greedy continuations for fixed prompts — the S4 report samples.
+
+    Identical prompts for every arm; each arm generates in its native
+    factorization and the output is converted back to bytes:
+
+    - pixel: condition on whole pixels (a trailing partial pixel is dropped
+      to keep the grid aligned, matching training), generate
+      ``ceil(max_new_bytes / 3)`` pixels greedily (``do_sample=False``),
+      take the first ``max_new_bytes`` bytes.
+    - byte: greedy loop over raw byte ids (256-way head), ``max_new_bytes``
+      steps, exact byte count.
+    - bpe: greedy token loop; bytes are recovered with ``bpe_reconstruct``
+      and truncated at ``max_new_bytes``. A step cap of ``4 * max_new_bytes``
+      guards the degenerate single-token repetition loops observed in the S2
+      BPE suffix diagnostic (the cap truncates, it never fabricates bytes).
+    """
+    prompts = SAMPLE_PROMPTS if prompts is None else prompts
+    device = _model_device(model)
+    model.eval()
+    samples = []
+    for prompt in prompts:
+        prompt = bytes(prompt)
+        context = prompt[-context_bytes:]
+        if arm == "pixel":
+            usable = len(context) - len(context) % 3
+            pixels = torch.tensor(list(context[:usable]), dtype=torch.uint8
+                                  ).reshape(1, -1, 3).float()
+            generated = model.generate_pixels(
+                pixels, max_new_pixels=-(-max_new_bytes // 3),
+                do_sample=False, top_k=0)
+            new_pixels = generated[0, pixels.shape[1]:]
+            # uint8, NOT long: int64 tobytes() emits 8 bytes per element.
+            continuation = new_pixels.to(torch.uint8).cpu().numpy().tobytes()[:max_new_bytes]
+        elif arm == "byte":
+            ids = torch.tensor(list(context), dtype=torch.long).unsqueeze(0).to(device)
+            generated = ids
+            for _ in range(max_new_bytes):
+                prediction = model(input_ids=generated).logits[:, -1].argmax(-1, keepdim=True)
+                generated = torch.cat((generated, prediction), dim=1)
+            # uint8, NOT long: int64 tobytes() emits 8 bytes per element.
+            continuation = generated[0, len(context):].to(torch.uint8).cpu().numpy().tobytes()
+        else:
+            context_ids = tokenizer.encode(context.decode("latin-1")).ids
+            gen = list(context_ids)
+            continuation = b""
+            for _ in range(4 * max_new_bytes):
+                batched = torch.tensor([gen], dtype=torch.long).to(device)
+                prediction = model(input_ids=batched).logits[:, -1].argmax(-1).item()
+                gen.append(prediction)
+                continuation = bpe_reconstruct(tokenizer, gen[len(context_ids):])
+                if len(continuation) >= max_new_bytes:
+                    break
+            continuation = continuation[:max_new_bytes]
+        samples.append({
+            "prompt": prompt.decode("latin-1"),
+            "continuation": continuation.decode("latin-1"),
+            "continuation_bytes": len(continuation),
+        })
+    return samples
+
+
 # ------------------------------------------------------------------- runs
 
 
@@ -675,6 +747,42 @@ def eval_checkpoint(args, backbone):
     print(json.dumps(report), flush=True)
 
 
+def sample_checkpoint(args, backbone):
+    """Load a finished checkpoint and write greedy report samples (S4).
+
+    Needs no datasets (unlike --eval_only): the prompts are fixed constants,
+    so --data is not required here.
+    """
+    register_auto_classes()
+    out = Path(args.output_dir).expanduser()
+    tokenizer = None
+    if args.arm == "bpe":
+        from tokenizers import Tokenizer
+        tok_path = Path(args.tokenizer).expanduser()
+        if tok_path.is_dir():
+            tok_path = tok_path / "tokenizer.json"
+        tokenizer = Tokenizer.from_file(str(tok_path))
+    use_cuda = not args.cpu and torch.cuda.is_available()
+    dtype = torch.bfloat16 if use_cuda else torch.float32
+    if args.arm == "pixel":
+        from transformers import AutoModelForCausalLM
+        model = AutoModelForCausalLM.from_pretrained(str(out), dtype=dtype)
+    else:
+        model = ByteLM.from_pretrained(str(out), dtype=dtype)
+    if use_cuda:
+        model = model.to("cuda")
+    samples = sample_generations(model, args.arm, tokenizer=tokenizer,
+                                 context_bytes=args.sample_context_bytes,
+                                 max_new_bytes=args.sample_max_bytes)
+    report = {"arm": args.arm, "samples": True,
+              "context_bytes": args.sample_context_bytes,
+              "max_new_bytes": args.sample_max_bytes,
+              "prompts": samples, "output_dir": str(out)}
+    (out / "scale_parity_samples.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\n")
+    print(json.dumps(report), flush=True)
+
+
 def train_tokenizer(args):
     """Train the byte-level BPE tokenizer on the recorded subset only."""
     stream = Path(args.data).expanduser().read_bytes()
@@ -700,7 +808,8 @@ def main():
     parser.add_argument("--arm", choices=ARMS, default="pixel")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--steps", type=int, default=2000)
-    parser.add_argument("--data", required=True, help="recorded train stream (.bin)")
+    parser.add_argument("--data", default=None,
+                        help="recorded train stream (.bin); not needed for --sample")
     parser.add_argument("--val_data", default=None, help="recorded val stream (.bin)")
     parser.add_argument("--tokenizer", default=None,
                         help="BPE tokenizer dir (required for --arm bpe)")
@@ -719,6 +828,11 @@ def main():
     parser.add_argument("--no_eval", action="store_true")
     parser.add_argument("--eval_only", action="store_true",
                         help="evaluate the checkpoint in --output_dir without training")
+    parser.add_argument("--sample", action="store_true",
+                        help="write greedy generation samples for the checkpoint "
+                             "in --output_dir (S4 report; needs no datasets)")
+    parser.add_argument("--sample_context_bytes", type=int, default=384)
+    parser.add_argument("--sample_max_bytes", type=int, default=96)
     parser.add_argument("--batch_size", type=int, default=2)
     parser.add_argument("--grad_accum", type=int, default=4)
     parser.add_argument("--learning_rate", type=float, default=3e-4)
@@ -742,6 +856,13 @@ def main():
     if args.train_tokenizer:
         train_tokenizer(args)
         return
+    if args.sample:
+        if args.arm == "bpe" and not args.tokenizer:
+            parser.error("--arm bpe requires --tokenizer")
+        sample_checkpoint(args, backbone)
+        return
+    if not args.data:
+        parser.error("--data is required")
     if args.arm == "bpe" and not args.tokenizer:
         parser.error("--arm bpe requires --tokenizer")
     if args.eval_only:

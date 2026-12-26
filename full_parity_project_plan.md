@@ -1198,6 +1198,22 @@ The training code path is identical either way, so the S3 comparison
 remains valid. First S3 datapoint: pixel at 9.29 s/it at step 75 (slightly
 faster than the S2 rate of 9.57 — the run will finish a touch early).
 
+**S3 results (seed 42; filled in as runs complete; all target 14,400 s).**
+
+| run | status (EST) | steps | s/step | wall (train) | peak GiB | FineWeb bpb | C4 bpb | suffix |
+|-----|--------------|-------|--------|--------------|----------|-------------|--------|--------|
+| pixel s42 | done 12:19 Dec 26 | 1,505 | 9.78 | 4.09 h | 40.4 | 2.759 | 2.899 | 2.54% (16/629) |
+| byte s42 | done 17:0x Dec 26 | 560 | 26.37 | 4.10 h | 42.4 | 2.589 | 2.735 | 1.11% (7/629) |
+| bpe s42 | running 17:16 Dec 26 (step 87/1995, 7.2 s/it) | 1,995 | — | — | — | — | — | — |
+
+Wall-clock reading so far (seed 42): at ~4 h each, **byte still leads pixel on
+loss** (FineWeb 2.589 vs 2.759, C4 2.735 vs 2.899 — a ~0.17 bpb gap), but the
+gap is far smaller than the steps-matched ~0.56 bpb, because byte only gets
+560 updates vs pixel's 1,505 in the same clock. The greedy six-byte suffix
+metric **flips to pixel's favor** (2.54% vs 1.11%) — with a single seed that
+flip is not yet resolvable (16 vs 7 correct of 629), which is why the second
+seed (S3 s43) is being added. BPE's wall-clock run completes the trio.
+
 **Phase S4 — verdict (PENDING).** Results tables, dual-matched comparison,
 FineWeb-Edu + C4 val bits/byte per arm, per-arm generation samples (3
 prompts each, greedy), verdict paragraph with confidence limits (2 seeds,

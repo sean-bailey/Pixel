@@ -162,6 +162,37 @@ def solve_intermediate(arm, bpe_vocab, backbone=None,
     return best
 
 
+def resolve_intermediate_and_target(arm, vocab, backbone,
+                                    intermediate_override=None):
+    """Resolve ``(intermediate, pin target)`` for one arm.
+
+    Default path (``intermediate_override is None``): the parity target is the
+    Pixel count of the backbone and ``solve_intermediate`` picks the arm's
+    intermediate width to land within tolerance of it — this is the path every
+    S2/S3 parity run used (all three arms pinned to the 8B target).
+
+    Override path (the optional scaling probe): use the explicit intermediate
+    directly and pin the model against its OWN declared count (deviation 0),
+    not the 8B parity target — the probe pins each size to itself, since a 1B
+    or 3.44B model is not supposed to match the 8B count. Arithmetic only; no
+    model is instantiated here.
+    """
+    if intermediate_override is not None:
+        intermediate = int(intermediate_override)
+        if arm == "pixel":
+            target = pixel_param_count(intermediate=intermediate, **backbone)
+        else:
+            target = byte_param_count(vocab, intermediate,
+                                      hidden=backbone["hidden_size"],
+                                      layers=backbone["num_hidden_layers"],
+                                      num_heads=backbone["num_attention_heads"],
+                                      kv_heads=backbone["num_key_value_heads"])
+        return intermediate, target
+    target = pixel_param_count(**backbone)
+    intermediate = solve_intermediate(arm, vocab, backbone, target=target)
+    return intermediate, target
+
+
 def param_pin(count, target=PIXEL_TARGET_PARAMS):
     """Report the parameter pin for a count: deviation and tolerance verdict."""
     deviation = (count - target) / target
@@ -639,8 +670,8 @@ def train_arm(args, backbone):
 
     vocab = 256 if args.arm == "byte" else (
         tokenizer.get_vocab_size() if tokenizer else BPE_VOCAB_SIZE)
-    target = pixel_param_count(**backbone)
-    intermediate = solve_intermediate(args.arm, vocab, backbone, target=target)
+    intermediate, target = resolve_intermediate_and_target(
+        args.arm, vocab, backbone, intermediate_override=args.intermediate)
     max_seq_len = args.block_bytes // 3 if args.arm == "pixel" else args.block_bytes
     use_cuda = not args.cpu and torch.cuda.is_available()
     dtype = torch.bfloat16 if use_cuda else torch.float32
@@ -844,6 +875,10 @@ def main():
     parser.add_argument("--layers", type=int, default=DEFAULT_BACKBONE["num_hidden_layers"])
     parser.add_argument("--heads", type=int, default=DEFAULT_BACKBONE["num_attention_heads"])
     parser.add_argument("--kv_heads", type=int, default=DEFAULT_BACKBONE["num_key_value_heads"])
+    parser.add_argument("--intermediate", type=int, default=None,
+                        help="override the solved intermediate width (scaling "
+                             "probe); the param pin then targets the model's own "
+                             "declared count instead of the 8B parity target")
     parser.add_argument("--resume", default=None)
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument("--mem_floor_gib", type=float, default=4.0)

@@ -26,6 +26,7 @@ from experiments.scale_parity import (  # noqa: E402
     ARMS,
     BPE_VOCAB_SIZE,
     DEFAULT_BACKBONE,
+    PIXEL_INTERMEDIATE,
     PIXEL_TARGET_PARAMS,
     SAMPLE_PROMPTS,
     ByteLM,
@@ -40,6 +41,7 @@ from experiments.scale_parity import (  # noqa: E402
     make_model,
     param_pin,
     pixel_param_count,
+    resolve_intermediate_and_target,
     solve_intermediate,
     suffix_accuracy,
     sample_generations,
@@ -100,6 +102,56 @@ def test_param_pin_rejects_out_of_tolerance():
     assert not param_pin(PIXEL_TARGET_PARAMS * 1.01)["within_tolerance"]
     assert not param_pin(PIXEL_TARGET_PARAMS * 0.99)["within_tolerance"]
     assert param_pin(PIXEL_TARGET_PARAMS)["within_tolerance"]
+
+
+def _backbone(**overrides):
+    bb = dict(DEFAULT_BACKBONE)
+    bb.update(overrides)
+    return bb
+
+
+def test_resolve_default_uses_solver():
+    """Default path (no override): pixel pins at its own backbone count at
+    int 14336 (the 8B target); byte/bpe solve intermediate to hit the parity
+    target within tolerance. This is the path every S2/S3 run used."""
+    bb = _backbone()
+    intermediate, target = resolve_intermediate_and_target("pixel", 256, bb)
+    assert intermediate == PIXEL_INTERMEDIATE
+    assert target == PIXEL_TARGET_PARAMS
+    intermediate, target = resolve_intermediate_and_target("byte", 256, bb)
+    assert target == PIXEL_TARGET_PARAMS
+    assert abs(byte_param_count(256, intermediate, hidden=bb["hidden_size"],
+                                layers=bb["num_hidden_layers"],
+                                num_heads=bb["num_attention_heads"],
+                                kv_heads=bb["num_key_value_heads"]) - target) \
+        <= 0.005 * target
+
+
+def test_resolve_override_pixel_pins_to_itself():
+    """Scaling probe: an explicit intermediate is used directly and the pin
+    target is the model's own declared count (deviation 0), NOT the 8B target.
+    The 1B probe config (2048/16/16/8, int 8097) lands within 0.1% of 1e9.
+    Arithmetic only — a ~1B model is never instantiated in a unit test."""
+    bb = _backbone(hidden_size=2048, num_hidden_layers=16,
+                   num_attention_heads=16, num_key_value_heads=8)
+    intermediate, target = resolve_intermediate_and_target(
+        "pixel", 256, bb, intermediate_override=8097)
+    assert intermediate == 8097
+    assert target == pixel_param_count(intermediate=8097, **bb)
+    assert abs(target - 1_000_000_000) <= 0.001 * 1_000_000_000
+    assert param_pin(target, target=target)["within_tolerance"]
+
+
+def test_resolve_override_byte_pins_to_itself():
+    """The override path also works for the token arms (pin is self-consistent)."""
+    bb = _backbone(hidden_size=2048, num_hidden_layers=16,
+                   num_attention_heads=16, num_key_value_heads=8)
+    intermediate, target = resolve_intermediate_and_target(
+        "byte", 256, bb, intermediate_override=4096)
+    assert intermediate == 4096
+    assert target == byte_param_count(256, 4096, hidden=2048, layers=16,
+                                      num_heads=16, kv_heads=8)
+    assert param_pin(target, target=target)["within_tolerance"]
 
 
 # ---------------------------------------------------------------- data parity

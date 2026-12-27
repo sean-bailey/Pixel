@@ -1259,13 +1259,113 @@ report").** Three additions, all staged and launched as one overnight chain
 
 Chain order: wait for `s3-parity` → verify bpe s42 results → `sample_s4.sh`
 → S3 s43 (fatal on failure) → probe (non-fatal, optional) → `sample_s4b.sh`
-→ `archive_scale_parity.sh`. Projected completion ≈ 17:00–19:00 EST Dec 27.
+→ `archive_scale_parity.sh`. Chain completed 15:32:43 EST Dec 27 (all stages
+rc=0; 14 runs total: 6 S2 + 6 S3 + 2 probe).
 
-**Phase S4 — verdict (PENDING).** Results tables, dual-matched comparison,
-FineWeb-Edu + C4 val bits/byte per arm, per-arm generation samples (3
-prompts each, greedy), verdict paragraph with confidence limits (2 seeds,
-one corpus slice, one hardware); README updated; checkpoints archived to
-`/mnt/nas18/model_build/checkpoints/scale-parity/`.
+**S3 seed-43 results (wall-clock, second seed; chain stage 3, 21:30 Dec 26 →
+10:53 Dec 27, all rc=0).** Same step counts/warmups as seed 42.
+
+| run | steps | s/step | wall (train) | peak GiB | FineWeb bpb | C4 bpb | suffix |
+|-----|-------|--------|--------------|----------|-------------|--------|--------|
+| pixel s43 | 1,505 | 9.85 | 4.12 h | 40.4 | 2.824 | 2.955 | 2.38% (15/629) |
+| byte s43 | 560 | 26.72 | 4.16 h | 42.4 | 2.586 | 2.729 | 1.43% (9/629) |
+| bpe s43 | 1,995 | 7.28 | 4.03 h | 42.4 | 2.559 | 2.738 | 0.00% (0/629) |
+
+Two-seed wall-clock means (FineWeb / C4 / suffix): **pixel 2.791 / 2.927 /
+2.46% (31/1258)**, **byte 2.588 / 2.732 / 1.27% (16/1258)**, **bpe 2.496 /
+2.677 / 0.00% (0/1258)**. Seed spread (FineWeb): pixel 0.065, byte 0.003, bpe
+0.127. The suffix inversion is now **two-seed consistent** (pixel 31 > byte 16
+> bpe 0 of 1,258). On loss, bpe's two seeds straddle byte's value (s42 2.432 <
+byte 2.588 < s43 2.559), so bpe-vs-byte at equal time is a statistical tie
+despite bpe's nominally better mean; pixel is decisively last (0.20–0.29 bpb
+behind, far exceeding any seed spread).
+
+**Scaling probe (optional, GOAL S4; pixel arm, equal steps 2,000, seed 42,
+warmup 100; chain stage 4, 10:53 → 14:57 Dec 27, both rc=0).** The 8B point
+reuses s2-pixel-s42 (held-out metrics recovered via `--eval_only`; training
+config identical). Param pins exact (deviation 0.0) via the `--intermediate`
+override.
+
+| size | params | s/step | wall | peak GiB | FineWeb bpb | C4 bpb | suffix |
+|------|--------|--------|------|----------|-------------|--------|--------|
+| 1B | 999,992,064 | 2.17 | 1.20 h | 6.2 | 2.624 | 2.781 | 4.45% (28/629) |
+| 3.44B | 3,439,255,296 | 4.98 | 2.77 h | 20.4 | 2.559 | 2.712 | 4.77% (30/629) |
+| 8B | 6,984,848,128 | 9.78 | 4.09 h | 40.4 | 2.604 | 2.748 | 4.29% (27/629) |
+
+**Pixel loss is essentially flat from 1B to 8B at 2,000 steps** (2.624 /
+2.559 / 2.604 FineWeb — max spread 0.065 bpb, non-monotonic, within the
+seed-noise range seen elsewhere). At this step budget the 8B model cannot
+leverage its extra capacity; the 3.44B model is nominally best. This is the
+clearest evidence that every Stage-2 verdict is a *budget* verdict, not an
+architecture verdict.
+
+**Phase S4 — verdict (COMPLETE).**
+
+*Steps-matched (S2, 2 seeds, 2,000 steps each; lower bpb is better):*
+
+| arm | FineWeb bpb | C4 bpb | suffix | s/step |
+|-----|-------------|--------|--------|--------|
+| byte | **2.036** | **2.174** | **5.17%** | 25.7 |
+| bpe | 2.314 | 2.478 | 0.08% | 7.2 |
+| pixel | 2.598 | 2.742 | 3.82% | 9.6 |
+
+Byte wins steps-matched on **both** loss and suffix; gaps (byte−bpe 0.28,
+bpe−pixel 0.28, byte−pixel 0.56 bpb) are ~9–18× the S2 seed spread (≤0.031),
+so the ranking is robust.
+
+*Wall-clock-matched (S3, 2 seeds, ~4 h each):*
+
+| arm | FineWeb bpb | C4 bpb | suffix | steps | s/step |
+|-----|-------------|--------|--------|-------|--------|
+| bpe | **2.496** | **2.677** | 0.00% | 1,995 | 7.2 |
+| byte | 2.588 | 2.732 | 1.27% | 560 | 26.4 |
+| pixel | 2.791 | 2.927 | **2.46%** | 1,505 | 9.8 |
+
+At equal time bpe and byte are tied on loss (bpe's seed spread straddles
+byte), and **pixel wins the suffix metric** (2.46% vs 1.27% vs 0.00%,
+two-seed consistent) while remaining last on loss.
+
+*Greedy generation samples (3 fixed prompts per arm, 96-byte continuations,
+greedy; full JSONs archived per run).* Every arm degenerates into repetition
+loops at this budget — no arm produces coherent text. Representative
+continuations for the prompt "The theory of evolution by natural selection":
+pixel → "the role of the record the server of the rest of the start to the
+server of…"; byte → "the state of the state of the state of the state…"; bpe
+→ "in and in and in and in and in…". BPE is the most collapsed (0% suffix,
+pure token loops), byte repeats a single phrase, pixel produces varied but
+still-degenerate bigrams. The suffix metric ranks the arms consistently with
+these samples.
+
+**Verdict: Pixel loses the dual-matched comparison at 8B.** On the primary
+held-out-loss metric, Pixel is last in *both* fair comparisons — behind byte
+by ~0.56 bpb at equal steps, and behind bpe/byte by ~0.20–0.29 bpb at equal
+wall clock. Pixel's only win is greedy six-byte suffix consistency at wall
+clock (2.46%, two-seed consistent), a secondary and noisy metric (629
+windows); at equal steps byte's suffix is actually higher (5.17% vs 3.82%).
+Per the GOAL, this negative verdict is the intended outcome: the measurement
+is delivered straight, not tuned.
+
+*On the "Pixel trains faster, so it could win" reading:* Pixel is ~2.7×
+faster per step than **byte** (9.8 vs 26.4 s/step — 3 bytes packed per pixel
+vs 3,072 tokens), but that speed did **not** convert into a loss win at
+matched wall clock, and **BPE is faster than both** (7.2 s/step). Pixel is
+"medium speed, worst loss"; BPE is "fastest speed, best (tied) loss". The
+speed advantage is real only relative to byte and is not a quality argument.
+
+*Limitations (confidence bounds).* (1) **Two seeds** per configuration —
+enough to separate the large loss gaps, not enough to resolve sub-0.1 bpb
+differences (bpe-vs-byte at wall clock is explicitly a tie). (2) **One corpus
+slice** — ~952 MB recorded FineWeb subset, ≈0.05 epochs; every model is
+badly undertrained, so this is a verdict at *this scale and budget*, not a
+claim that pixel is fundamentally worse. (3) **One hardware platform** (DGX
+Spark, GB10). (4) The probe's 8B point is eval-recovered (no training
+results JSON), though its training config is identical to the others. (5) The
+suffix metric is noisy at 629 windows; the wall-clock pixel win is consistent
+across seeds but small in absolute terms (31 vs 16 vs 0).
+
+README updated with the Stage-2 verdict (toy-scale results retained as
+history). Checkpoints archived to `/mnt/nas18/model_build/checkpoints/
+scale-parity/` (14 runs + README manifest, verified 15:32 EST Dec 27).
 
 ---
 

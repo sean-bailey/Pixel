@@ -146,6 +146,53 @@ Multimodal support (ViT encoder + projector, `image_split` insertion,
 causality-proven) is structurally tested but the shipped checkpoints are
 text-only; the COYO alignment stage was intentionally skipped.
 
+## Stage 2 — scale-parity verdict: does Pixel win at 8B?
+
+The headline question: at ~7.0B parameters, does the tokenizer-free RGB-pixel
+factorization match or beat byte-level and 32k-BPE baselines on real web text,
+under **two** fair comparisons — equal training *steps* and equal *wall
+clock*? All three arms share one backbone family, one recorded FineWeb-Edu
+training slice, identical held-out byte streams, and bits/byte normalization
+(BPE loss scored by original bytes). Full measurements, commands, seeds and
+timestamps: [`full_parity_project_plan.md`](full_parity_project_plan.md) §10.2.
+
+**Verdict: Pixel loses the dual-matched comparison at 8B.** On held-out loss
+it is last in both fair comparisons. This negative result is the intended
+outcome of the experiment — delivered as a straight measurement, not tuned.
+
+| comparison | FineWeb bpb (byte / BPE / pixel) | winner |
+| --- | --- | --- |
+| equal steps (2,000, 2 seeds) | **2.04** / 2.31 / 2.60 | byte |
+| equal wall clock (~4 h, 2 seeds) | 2.59 / **2.50** / 2.79 | bpe ≈ byte (tie) |
+
+At equal steps byte also leads the greedy six-byte suffix metric (5.2% vs
+pixel 3.8% vs BPE 0.1%). At equal wall clock the suffix metric inverts —
+pixel 2.5% > byte 1.3% > BPE 0.0%, consistent across both seeds — but pixel
+still trails on loss, and the suffix gap is small in absolute terms (31 vs 16
+vs 0 of 1,258 windows). Every arm degenerates into repetition loops at this
+budget (≈0.05 epochs); none produces coherent text.
+
+**Throughput.** Pixel is ~2.7× faster per step than byte (9.8 vs 26.4 s/step —
+3 bytes packed per pixel vs 3,072 tokens), but slower than BPE (7.2 s/step).
+The speed advantage is real only relative to byte and does not convert into a
+loss win at matched wall clock.
+
+**Scaling probe (pixel arm, equal 2,000 steps).** Loss is essentially flat
+from 1B to 8B — 2.62 / 2.56 / 2.60 FineWeb bpb for 1B / 3.44B / 8B — so at
+this step budget the 8B model cannot leverage its extra capacity. Every
+Stage-2 result is a verdict at *this scale and budget*, not a claim that the
+pixel architecture is fundamentally worse.
+
+**Limitations.** Two seeds; one ~952 MB corpus slice (≈0.05 epochs); one
+hardware platform (DGX Spark, GB10); the probe's 8B point is eval-recovered.
+Sub-0.1 bpb differences (e.g. BPE-vs-byte at wall clock) are explicitly ties.
+
+Checkpoints and per-run artifacts: NAS
+`model_build/checkpoints/scale-parity/` (14 runs). Harness:
+[`experiments/scale_parity.py`](experiments/scale_parity.py) (three arms,
+parameter solver, shared metric suite, `--sample` generation); tests in
+[`tests/test_scale_parity.py`](tests/test_scale_parity.py).
+
 ## Evaluation and interpretation
 
 The repository includes controlled synthetic held-out experiments in `experiments/`. These are correctness and methodology demonstrations, not evidence of broad language understanding or superiority to byte/BPE baselines. For claims about efficiency, compare models at matched parameter counts **and** matched wall-clock update time, report multiple paired seeds, and include actual validation BPB and hardware/software metadata.

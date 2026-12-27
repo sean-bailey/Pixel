@@ -1204,15 +1204,31 @@ faster than the S2 rate of 9.57 — the run will finish a touch early).
 |-----|--------------|-------|--------|--------------|----------|-------------|--------|--------|
 | pixel s42 | done 12:19 Dec 26 | 1,505 | 9.78 | 4.09 h | 40.4 | 2.759 | 2.899 | 2.54% (16/629) |
 | byte s42 | done by 17:07 Dec 26 | 560 | 26.37 | 4.10 h | 42.4 | 2.589 | 2.735 | 1.11% (7/629) |
-| bpe s42 | running 17:16 Dec 26 (step 87/1995, 7.2 s/it) | 1,995 | — | — | — | — | — | — |
+| bpe s42 | done 21:21 Dec 26 | 1,995 | 7.26 | 4.03 h | 42.8 | 2.432 | 2.616 | 0.00% (0/629) |
 
-Wall-clock reading so far (seed 42): at ~4 h each, **byte still leads pixel on
-loss** (FineWeb 2.589 vs 2.759, C4 2.735 vs 2.899 — a ~0.17 bpb gap), but the
-gap is far smaller than the steps-matched ~0.56 bpb, because byte only gets
-560 updates vs pixel's 1,505 in the same clock. The greedy six-byte suffix
-metric **flips to pixel's favor** (2.54% vs 1.11%) — with a single seed that
-flip is not yet resolvable (16 vs 7 correct of 629), which is why the second
-seed (S3 s43) is being added. BPE's wall-clock run completes the trio.
+S3 seed-42 trio complete (unit `s3-parity` ALL DONE 21:21:35 EST Dec 26;
+all three rc=0; param pins within tolerance: pixel 0.0, byte -2.5e-6, bpe
+-4.0e-5). Chain unit `after-s3` picked up at 21:22:09 (stage 2: core
+samples).
+
+**Wall-clock reading (seed 42, complete).** Two findings:
+
+1. **The loss ranking flips between the two matches.** Steps-matched: byte
+   (2.020) > bpe (2.318) > pixel (2.604). Wall-clock-matched: **bpe (2.432) >
+   byte (2.589) > pixel (2.759)** on FineWeb, and bpe (2.616) > byte (2.735) >
+   pixel (2.899) on C4. BPE's speed (7.26 s/step vs byte's 26.37) buys it
+   1,995 updates vs byte's 560 in the same 4 h, and that more than offsets
+   byte's per-step efficiency advantage (0.30 bpb at equal steps). Pixel is
+   last on loss in both matches; its gap to the leader widens slightly from
+   ~0.29 bpb (steps) to ~0.33 bpb (wall clock).
+2. **The suffix metric inverts the loss ranking entirely**: pixel 2.54% >
+   byte 1.11% > bpe 0.00%. BPE's greedy repetition loops (diagnosed as
+   genuine at S2) persist with ~1,400 more steps (0/629). Pixel's suffix
+   edge is single-seed here (16 vs 7 vs 0 of 629) — the S3 seed-43 run
+   (chain stage 3) is what makes it resolvable.
+
+Peak memory: bpe 42.8 GiB > byte 42.4 > pixel 40.4 — no arm near the 128 GB
+ceiling; the memory story is uniform across factorizations.
 
 **Round-out additions (user lifted the budget cap ~17:05 EST Dec 26:
 "don't worry about the budget … round this out to get good data for our

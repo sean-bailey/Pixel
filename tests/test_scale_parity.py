@@ -14,6 +14,7 @@ import math
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -32,8 +33,10 @@ from experiments.scale_parity import (  # noqa: E402
     ByteLM,
     ByteWindowDataset,
     ParityCollator,
+    TrajectoryEvalCallback,
     bpe_param_count,
     bpe_reconstruct,
+    build_parser,
     byte_param_count,
     fit_bpe_tokenizer,
     heldout_bits_per_byte,
@@ -576,3 +579,347 @@ def test_scale_parity_cli_sample_cpu(tmp_path):
     for sample in report["prompts"]:
         assert sample["continuation_bytes"] <= 16
         assert sample["prompt"]  # nonempty prompt echoed back
+
+
+# ------------------------------------------------- group-size generalization
+# Stage 3 (group_size_project_plan.md §4.3-4.6): the harness must serve every
+# pixel group size G ∈ {3, 4, 6, 8, 12} from the same code path, with the
+# G=3 behavior unchanged. The repo core (pixel/encoding.py, pixel/data.py)
+# stays untouched at G=3; G-aware packing lives in the harness only.
+
+GROUP_SIZES = (3, 4, 6, 8, 12)
+_TOY_BACKBONE = dict(hidden_size=64, num_hidden_layers=2, num_attention_heads=4,
+                     num_key_value_heads=2)
+
+
+def _toy_pixel_model(group_size, max_seq_len=16, intermediate=128):
+    from pixel import PixelConfig, PixelForCausalLM
+    config = PixelConfig(hidden_size=64, num_hidden_layers=2, num_attention_heads=4,
+                         num_key_value_heads=2, intermediate_size=intermediate,
+                         max_position_embeddings=max_seq_len, channels=group_size)
+    model = PixelForCausalLM(config)
+    model.eval()
+    return model
+
+
+def _deterministic_stream(length=256):
+    """Every byte value present; no structure to exploit by coincidence."""
+    return bytes(range(256)) * (length // 256)
+
+
+# ------------------------------------------------------------------ §4.3 data
+
+
+def test_pixel_dataset_roundtrips_every_group_size():
+    """G ∈ {3,4,6,8,12}: windows pack as view(-1, G) and decode back to the
+    exact original bytes, at every index of the stream."""
+    stream = _deterministic_stream(600)
+    block = 24  # divisible by every G under test
+    for g in GROUP_SIZES:
+        ds = ByteWindowDataset(stream, block, "pixel", group_size=g)
+        for i in range(len(ds)):
+            start = i * (block - 1)
+            window = stream[start:start + block]
+            row = ds[i]
+            assert row["pixel_values"].shape == (block // g, g)
+            assert row["labels"].shape == (block // g, g)
+            # Byte-exact round-trip: float pixels cast back to uint8.
+            packed = row["pixel_values"].to(torch.uint8).flatten().numpy().tobytes()
+            assert packed == window, (g, i)
+            # Labels are packed 2D (n, G) per the harness contract; flatten
+            # before comparing to the flat window bytes.
+            assert row["labels"].flatten().tolist() == list(window)
+
+
+def test_pixel_dataset_rejects_undivisible_block():
+    """block_bytes % G != 0 is a hard error — no silent partial pixels."""
+    stream = _deterministic_stream(256)
+    for g, block in ((4, 26), (3, 25), (8, 20), (12, 30)):
+        with pytest.raises(ValueError):
+            ByteWindowDataset(stream, block, "pixel", group_size=g)
+    # Divisible blocks construct cleanly at the same sizes.
+    for g, block in ((4, 24), (3, 24), (8, 24), (12, 24)):
+        assert len(ByteWindowDataset(stream, block, "pixel", group_size=g)) >= 1
+
+
+def test_window_bytes_identical_across_arms_and_group_sizes():
+    """The raw byte span of window i is arm/G-independent: every arm sees the
+    same bytes at the same index (the fairness contract of the sweep)."""
+    stream = _deterministic_stream(300)
+    block = 24
+    tokenizer = fit_bpe_tokenizer(stream.decode("latin-1"), vocab_size=384)
+    reference = ByteWindowDataset(stream, block, "byte")
+    arms = [("pixel", {"group_size": g}) for g in GROUP_SIZES]
+    arms += [("byte", {}), ("bpe", {"tokenizer": tokenizer})]
+    for arm, kw in arms:
+        ds = ByteWindowDataset(stream, block, arm, **kw)
+        assert len(ds) == len(reference)
+        for i in range(len(ds)):
+            assert ds.window_bytes(i) == reference.window_bytes(i), (arm, i)
+
+
+def test_pixel_param_count_tracks_group_size():
+    """Closed-form G-form count equals the real model count for every G, and
+    the delta from G=3 is exactly the added channel machinery."""
+    for g in GROUP_SIZES:
+        model = _toy_pixel_model(g)
+        real = sum(p.numel() for p in model.parameters())
+        formula = pixel_param_count(intermediate=128, channels=g, **_TOY_BACKBONE)
+        assert real == formula, (g, real, formula)
+    # Delta arithmetic: per extra channel = input projection row (h) + channel
+    # head (256h + 256) + conditional embedding (256h); G=3 has 2 conditionals.
+    base = pixel_param_count(intermediate=128, channels=3, **_TOY_BACKBONE)
+    for g in GROUP_SIZES:
+        count = pixel_param_count(intermediate=128, channels=g, **_TOY_BACKBONE)
+        expected = (g - 3) * (64 + 256 * 64 + 256) + (g - 3) * 256 * 64
+        assert count - base == expected, g
+
+
+def test_resolve_intermediate_threads_group_size():
+    """The override path pins a pixel arm against its OWN G-form count."""
+    bb = _backbone(hidden_size=2048, num_hidden_layers=16,
+                   num_attention_heads=16, num_key_value_heads=8)
+    for g in GROUP_SIZES:
+        intermediate, target = resolve_intermediate_and_target(
+            "pixel", 256, bb, intermediate_override=8097, group_size=g)
+        assert intermediate == 8097
+        assert target == pixel_param_count(intermediate=8097, channels=g, **bb)
+
+
+# ----------------------------------------------------------------- §4.4 metrics
+
+
+def test_heldout_scored_bytes_track_group_size():
+    """Pixel scored bytes per window = (seq - 1) * G = block_bytes - G, for
+    every G; the normalization stays honest per original byte."""
+    stream = _deterministic_stream(600)
+    block = 24
+    for g in GROUP_SIZES:
+        ds = ByteWindowDataset(stream, block, "pixel", group_size=g)
+        model = _toy_pixel_model(g, max_seq_len=block // g)
+        result = heldout_bits_per_byte(model, "pixel", ds, batch_size=2)
+        rows = len(ds)
+        assert result["windows"] == rows
+        assert result["scored_bytes"] == (block - g) * rows, g
+        assert result["bpb"] > 0 and math.isfinite(result["bpb"])
+
+
+def test_suffix_accuracy_compares_first_six_bytes():
+    """Pixel suffix rule, all G: condition on all but the last ceil(6/G)
+    pixels, generate ceil(6/G) pixels, decode, compare the FIRST 6 bytes.
+
+    Deterministic via a stubbed generate_pixels (greedy on a random model is
+    not testable); the stub replays the dataset's true target pixels so the
+    comparison semantics — not the model — are what gets tested.
+    """
+    stream = _deterministic_stream(300)
+    block = 24
+    for g in GROUP_SIZES:
+        n_pixels = -(-6 // g)  # ceil(6/G)
+        ds = ByteWindowDataset(stream, block, "pixel", group_size=g)
+        model = _toy_pixel_model(g, max_seq_len=block // g)
+        cursor = {"i": 0}
+
+        def replay_target(pixels, max_new_pixels, do_sample=False, top_k=0):
+            row = ds[cursor["i"]]
+            cursor["i"] += 1
+            assert max_new_pixels == n_pixels
+            return row["pixel_values"][-max_new_pixels:].unsqueeze(0)
+
+        model.generate_pixels = replay_target
+        result = suffix_accuracy(model, "pixel", ds, batch_size=1, max_windows=4)
+        assert result["suffix_total"] == 4
+        assert result["suffix_accuracy"] == 1.0, g
+
+        # The FIRST 6 decoded bytes are the contract: for G >= 8 one generated
+        # pixel carries more than 6 bytes, and perturbing bytes beyond the
+        # sixth must NOT flip the verdict.
+        if g >= 8:
+            def replay_target_tailed(pixels, max_new_pixels, do_sample=False, top_k=0):
+                row = ds[cursor["i"]]
+                cursor["i"] += 1
+                tail = row["pixel_values"][-max_new_pixels:].unsqueeze(0).clone()
+                tail[0, 0, 6:] = (tail[0, 0, 6:] + 1) % 256
+                return tail
+
+            model.generate_pixels = replay_target_tailed
+            cursor["i"] = 0  # replay the SAME windows the clean replay scored
+            result = suffix_accuracy(model, "pixel", ds, batch_size=1, max_windows=4)
+            assert result["suffix_accuracy"] == 1.0, g  # tail bytes ignored
+
+            def replay_target_head(pixels, max_new_pixels, do_sample=False, top_k=0):
+                row = ds[cursor["i"]]
+                cursor["i"] += 1
+                tail = row["pixel_values"][-max_new_pixels:].unsqueeze(0).clone()
+                tail[0, 0, 0] = (tail[0, 0, 0] + 1) % 256
+                return tail
+
+            model.generate_pixels = replay_target_head
+            cursor["i"] = 0  # replay the SAME windows as the other two replays
+            result = suffix_accuracy(model, "pixel", ds, batch_size=1, max_windows=4)
+            assert result["suffix_accuracy"] == 0.0, g  # first byte is compared
+
+
+def test_suffix_accuracy_g3_matches_two_pixel_rule():
+    """G=3 regression: the generalized rule reduces to the historical
+    'generate two pixels, compare both' — the old 2-pixel comparison and the
+    new byte comparison must agree on the same stubbed generations."""
+    stream = _deterministic_stream(300)
+    ds = ByteWindowDataset(stream, 24, "pixel", group_size=3)
+    model = _toy_pixel_model(3, max_seq_len=8)
+    cursor = {"i": 0}
+
+    def replay_target(pixels, max_new_pixels, do_sample=False, top_k=0):
+        row = ds[cursor["i"]]
+        cursor["i"] += 1
+        assert max_new_pixels == 2
+        return row["pixel_values"][-2:].unsqueeze(0)
+
+    model.generate_pixels = replay_target
+    result = suffix_accuracy(model, "pixel", ds, batch_size=1, max_windows=3)
+    assert result["suffix_accuracy"] == 1.0
+
+
+def test_sample_generations_group_size_trim_and_decode():
+    """Pixel samples at G: trailing partial pixels are trimmed to the nearest
+    whole-pixel multiple, generation count is ceil(max_new_bytes / G), and the
+    decoded bytes match a direct generate_pixels call exactly."""
+    prompt = bytes(range(20))  # 20 bytes: G=8 trims to 16, G=4 to 20, G=3 to 18
+    for g in GROUP_SIZES:
+        model = _toy_pixel_model(g, max_seq_len=32)
+        samples = sample_generations(model, "pixel", prompts=[prompt],
+                                     context_bytes=64, max_new_bytes=10)
+        usable = len(prompt) - len(prompt) % g
+        pixels = torch.tensor(list(prompt[:usable]), dtype=torch.uint8
+                              ).reshape(1, -1, g).float()
+        direct = model.generate_pixels(pixels, max_new_pixels=-(-10 // g),
+                                       do_sample=False, top_k=0)
+        expected = direct[0, pixels.shape[1]:].to(torch.uint8).cpu().numpy().tobytes()[:10]
+        assert samples[0]["continuation_bytes"] == 10, g
+        assert samples[0]["continuation"].encode("latin-1") == expected, g
+
+
+# ---------------------------------------------------------------- §4.5 trajectory
+
+
+def _fake_state(step):
+    import types
+    return types.SimpleNamespace(global_step=step)
+
+
+def test_trajectory_callback_fires_at_expected_steps(tmp_path):
+    """The callback appends {step, bpb} only on steps divisible by ``every``,
+    restores training mode afterwards, and records honest scored bytes."""
+    stream = _deterministic_stream(300)
+    ds = ByteWindowDataset(stream, 24, "pixel", group_size=3)
+    model = _toy_pixel_model(3, max_seq_len=8)
+    path = tmp_path / "trajectory.jsonl"
+    callback = TrajectoryEvalCallback(every=2, model=model, arm="pixel",
+                                      dataset=ds, path=path)
+    model.train()
+    for step in range(1, 6):
+        callback.on_step_end(types.SimpleNamespace(), _fake_state(step),
+                             types.SimpleNamespace())
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [r["step"] for r in records] == [2, 4]
+    assert all(r["bpb"] > 0 and math.isfinite(r["bpb"]) for r in records)
+    assert all(r["scored_bytes"] == (24 - 3) * min(256, len(ds)) for r in records)
+    assert model.training  # training mode restored after mid-training eval
+
+
+def test_trajectory_file_is_append_only_and_resumable(tmp_path):
+    """A resumed run appends to the existing trajectory.jsonl; prior points
+    survive untouched (the file is an audit trail, never truncated)."""
+    stream = _deterministic_stream(300)
+    ds = ByteWindowDataset(stream, 24, "pixel", group_size=3)
+    model = _toy_pixel_model(3, max_seq_len=8)
+    path = tmp_path / "trajectory.jsonl"
+    path.write_text(json.dumps({"step": 2000, "bpb": 3.14159}) + "\n")
+    callback = TrajectoryEvalCallback(every=2000, model=model, arm="pixel",
+                                      dataset=ds, path=path)
+    callback.on_step_end(types.SimpleNamespace(), _fake_state(2000),
+                         types.SimpleNamespace())
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [r["step"] for r in records] == [2000, 2000]
+    assert records[0]["bpb"] == 3.14159  # the prior point is untouched
+
+
+def test_trajectory_eval_subset_identical_across_arms():
+    """The mid-training eval subset is the first ``max_windows`` windows of
+    the held-out stream — byte-identical across arms (fairness contract)."""
+    stream = _deterministic_stream(300)
+    block = 24
+    tokenizer = fit_bpe_tokenizer(stream.decode("latin-1"), vocab_size=384)
+    pixel_ds = ByteWindowDataset(stream, block, "pixel", group_size=4)
+    byte_ds = ByteWindowDataset(stream, block, "byte")
+    bpe_ds = ByteWindowDataset(stream, block, "bpe", tokenizer=tokenizer)
+    for i in range(3):  # the subset any callback would score
+        span = pixel_ds.window_bytes(i)
+        assert span == byte_ds.window_bytes(i) == bpe_ds.window_bytes(i)
+
+
+# -------------------------------------------------------------------- §4.6 CLI
+
+
+def test_cli_defaults_and_group_size():
+    """--group-size defaults to 3, --eval_every defaults to 0 (off); both are
+    recorded in the results JSON (covered by the smoke test below)."""
+    args = build_parser().parse_args(["--output_dir", "x"])
+    assert args.group_size == 3
+    assert args.eval_every == 0
+    args = build_parser().parse_args(["--output_dir", "x", "--group-size", "12",
+                                      "--eval_every", "2000", "--val_data", "v.bin"])
+    assert args.group_size == 12
+    assert args.eval_every == 2000
+
+
+def test_cli_rejects_bad_group_size_and_eval_without_val():
+    """--group-size < 1 is refused; --eval_every without --val_data is refused
+    (trajectory scoring needs held-out windows)."""
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--output_dir", "x", "--group-size", "0",
+                                   "--data", "d.bin", "--val_data", "v.bin"])
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--output_dir", "x", "--eval_every", "100",
+                                   "--data", "d.bin"])
+
+
+@pytest.mark.parametrize("group_size", GROUP_SIZES)
+def test_cli_smoke_group_sizes(tmp_path, group_size):
+    """End-to-end CPU smoke at toy scale for every G: 1 step, block 24
+    (divisible by all G), trajectory on (eval_every=1). Proves the whole
+    Stage-3 command path — packing, model, metrics, trajectory, results JSON —
+    for each arm configuration that will run on Spark."""
+    stream = _deterministic_stream(480)
+    data = tmp_path / "train.bin"
+    data.write_bytes(stream)
+    val = tmp_path / "val.bin"
+    val.write_bytes(_deterministic_stream(256))
+    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    out = tmp_path / f"smoke-g{group_size}"
+    cmd = [sys.executable, str(ROOT / "experiments" / "scale_parity.py"),
+           "--arm", "pixel", "--group-size", str(group_size),
+           "--data", str(data), "--val_data", str(val),
+           "--block_bytes", "24", "--eval_block_bytes", "24",
+           "--batch_size", "2", "--grad_accum", "1", "--steps", "1",
+           "--eval_every", "1",
+           "--hidden_size", "64", "--layers", "2", "--heads", "4",
+           "--kv_heads", "2", "--intermediate", "128", "--cpu",
+           "--mem_floor_gib", "0", "--eval_windows", "2", "--c4_rows", "0",
+           "--output_dir", str(out)]
+    proc = subprocess.run(cmd, cwd=ROOT, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, timeout=900)
+    assert proc.returncode == 0, proc.stdout
+    report = json.loads((out / "scale_parity_results.json").read_text())
+    assert report["arm"] == "pixel"
+    assert report["group_size"] == group_size
+    assert report["param_pin"]["within_tolerance"]
+    assert report["parameters"] == pixel_param_count(
+        intermediate=128, channels=group_size, **_TOY_BACKBONE)
+    assert report["heldout"]["fineweb"]["bpb"] > 0
+    assert report["trajectory"]
+    trajectory = [json.loads(line)
+                  for line in (out / "trajectory.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in trajectory] == [1]
+    assert trajectory[0]["bpb"] > 0

@@ -123,10 +123,14 @@ def bpe_param_count(vocab, intermediate, **kwargs):
     return byte_param_count(vocab, intermediate, **kwargs)
 
 
-def pixel_param_count(intermediate=PIXEL_INTERMEDIATE, **backbone):
-    """Closed-form count for the Pixel arm (delegates to the config)."""
+def pixel_param_count(intermediate=PIXEL_INTERMEDIATE, channels=3, **backbone):
+    """Closed-form count for the Pixel arm (delegates to the config).
+
+    ``channels`` is the group size G (Stage 3): the count is the G-form of
+    plan §4.1, so each pixel-G arm pins against its OWN declared count.
+    """
     return PixelConfig.param_count(PixelConfig(intermediate_size=intermediate,
-                                               **backbone))
+                                               channels=channels, **backbone))
 
 
 def solve_intermediate(arm, bpe_vocab, backbone=None,
@@ -163,7 +167,7 @@ def solve_intermediate(arm, bpe_vocab, backbone=None,
 
 
 def resolve_intermediate_and_target(arm, vocab, backbone,
-                                    intermediate_override=None):
+                                    intermediate_override=None, group_size=3):
     """Resolve ``(intermediate, pin target)`` for one arm.
 
     Default path (``intermediate_override is None``): the parity target is the
@@ -174,13 +178,16 @@ def resolve_intermediate_and_target(arm, vocab, backbone,
     Override path (the optional scaling probe): use the explicit intermediate
     directly and pin the model against its OWN declared count (deviation 0),
     not the 8B parity target — the probe pins each size to itself, since a 1B
-    or 3.44B model is not supposed to match the 8B count. Arithmetic only; no
-    model is instantiated here.
+    or 3.44B model is not supposed to match the 8B count. For pixel arms
+    ``group_size`` selects which G-form count the override pins against
+    (Stage-3 G sweep: one intermediate across all G arms, each arm pinned to
+    its own declared count). Arithmetic only; no model is instantiated here.
     """
     if intermediate_override is not None:
         intermediate = int(intermediate_override)
         if arm == "pixel":
-            target = pixel_param_count(intermediate=intermediate, **backbone)
+            target = pixel_param_count(intermediate=intermediate,
+                                       channels=group_size, **backbone)
         else:
             target = byte_param_count(vocab, intermediate,
                                       hidden=backbone["hidden_size"],
@@ -263,11 +270,14 @@ class ByteLM(PixelPreTrainedModel):
         return CausalLMOutput(loss=loss, logits=logits)
 
 
-def make_model(arm, intermediate, vocab, backbone, max_seq_len, use_cuda, dtype):
+def make_model(arm, intermediate, vocab, backbone, max_seq_len, use_cuda, dtype,
+               group_size=3):
     """Instantiate one arm on the target device/dtype without CPU spikes."""
     config = PixelConfig(intermediate_size=intermediate,
                          max_position_embeddings=max_seq_len, **backbone)
-    if arm != "pixel":
+    if arm == "pixel":
+        config.channels = group_size  # Stage 3: G-aware pixel factorization
+    else:
         config.vocab_size = vocab
     if use_cuda:
         old = torch.get_default_dtype()
@@ -291,20 +301,29 @@ class ByteWindowDataset(Dataset):
     Window ``i`` covers bytes ``[i*(block-1), i*(block-1) + block)``. The
     length depends only on the stream and block size, so every arm has the
     same length and the HF seeded sampler yields the same indices everywhere.
+    Pixel arms pack each window as ``view(-1, group_size)`` (Stage 3: G is a
+    harness parameter; ``block_bytes % group_size == 0`` is enforced).
     """
 
-    def __init__(self, stream, block_bytes, arm, tokenizer=None):
+    def __init__(self, stream, block_bytes, arm, tokenizer=None, group_size=3):
         if arm not in ARMS:
             raise ValueError(f"unknown arm {arm!r}")
-        if arm == "pixel" and block_bytes % 3:
-            raise ValueError("pixel windows must contain whole RGB pixels")
+        if group_size < 1:
+            raise ValueError("group_size must be >= 1")
+        if arm == "pixel" and block_bytes % group_size:
+            raise ValueError(f"pixel windows must contain whole {group_size}-byte "
+                             f"groups (block_bytes {block_bytes} is not divisible "
+                             f"by group_size {group_size})")
         if block_bytes < 4:
             raise ValueError("block_bytes must be >= 4")
         if arm == "bpe" and tokenizer is None:
             raise ValueError("the BPE arm needs a tokenizer")
         self.arm = arm
         self.block_bytes = block_bytes
+        self.group_size = group_size
         self.stride = block_bytes - 1
+        if not stream:
+            raise ValueError("empty stream")
         self.data = torch.frombuffer(bytearray(stream), dtype=torch.uint8)
         self.count = 1 + (len(stream) - block_bytes) // self.stride
         if self.count < 1:
@@ -325,8 +344,9 @@ class ByteWindowDataset(Dataset):
         start = index * self.stride
         chunk = self.data[start:start + self.block_bytes]
         if self.arm == "pixel":
-            pixels = chunk.view(-1, 3).float()
-            return {"pixel_values": pixels, "labels": chunk.view(-1, 3).long()}
+            pixels = chunk.view(-1, self.group_size).float()
+            return {"pixel_values": pixels,
+                    "labels": chunk.view(-1, self.group_size).long()}
         if self.arm == "byte":
             ids = chunk.long()
             return {"input_ids": ids, "labels": ids.clone()}
@@ -440,9 +460,10 @@ def heldout_bits_per_byte(model, arm, dataset, tokenizer=None, batch_size=4,
     """Bits per byte over held-out windows (batched, identical per arm).
 
     Each arm is scored on its native shift convention: Pixel scores every
-    byte after the first pixel (3 bytes), Byte every byte after the first,
-    BPE every byte covered by tokens after the first. The scored-byte count
-    is exact per arm and recorded, so the normalization is honest.
+    byte after the first group (G bytes per position, Stage 3), Byte every
+    byte after the first, BPE every byte covered by tokens after the first.
+    The scored-byte count is exact per arm and recorded, so the
+    normalization is honest.
     """
     model.eval()
     device = _model_device(model)
@@ -458,7 +479,7 @@ def heldout_bits_per_byte(model, arm, dataset, tokenizer=None, batch_size=4,
         batch = {k: v.to(device) for k, v in collator(rows).items()}
         if arm == "pixel":
             outputs = model(pixel_values=batch["pixel_values"], labels=batch["labels"])
-            scored = (batch["labels"].shape[1] - 1) * 3 * len(rows)
+            scored = (batch["labels"].shape[1] - 1) * dataset.group_size * len(rows)
             total_nll += outputs.loss.item() * scored
         else:
             outputs = model(input_ids=batch["input_ids"], labels=batch["labels"])
@@ -490,8 +511,10 @@ def suffix_accuracy(model, arm, dataset, tokenizer=None, batch_size=8,
                     max_windows=None):
     """Greedy six-byte suffix recovery on held-out windows.
 
-    Pixel: condition on all but the last two pixels, generate two pixels.
-    Byte: condition on all but the last six bytes, generate six.
+    Pixel: condition on all but the last ceil(6/G) pixels, generate ceil(6/G)
+    pixels, decode, and compare the FIRST six bytes (G=3 reduces exactly to
+    the historical two-pixel rule). Byte: condition on all but the last six
+    bytes, generate six.
     BPE: condition on the tokens of all but the last six bytes, generate
     eight tokens (each >= 1 byte, so >= 8 bytes), reconstruct the generated
     bytes with ``bpe_reconstruct`` and compare the first six. BPE contexts are
@@ -511,11 +534,17 @@ def suffix_accuracy(model, arm, dataset, tokenizer=None, batch_size=8,
         indices = list(range(start, min(start + batch_size, count)))
         rows = [dataset[i] for i in indices]
         if arm == "pixel":
-            pixels = torch.stack([r["pixel_values"][:-2] for r in rows]).to(device)
-            targets = torch.stack([r["pixel_values"][-2:] for r in rows]).to(device)
-            generated = model.generate_pixels(pixels, max_new_pixels=2,
+            # Stage 3: G-aware suffix rule. At G > 3 one generated pixel can
+            # carry more than six bytes; only the first six decoded bytes are
+            # compared, so a correct six-byte suffix is never rejected.
+            n_pixels = -(-6 // dataset.group_size)
+            pixels = torch.stack([r["pixel_values"][:-n_pixels] for r in rows]).to(device)
+            targets = torch.stack([r["pixel_values"][-n_pixels:] for r in rows]).to(device)
+            generated = model.generate_pixels(pixels, max_new_pixels=n_pixels,
                                               do_sample=False, top_k=0)
-            correct += int((generated[:, -2:] == targets).flatten(1).all(1).sum())
+            gen_bytes = generated.to(torch.uint8).flatten(1)[:, :6]
+            target_bytes = targets.to(torch.uint8).flatten(1)[:, :6]
+            correct += int((gen_bytes == target_bytes).all(1).sum())
         elif arm == "byte":
             context = torch.stack([r["input_ids"][:-6] for r in rows]).to(device)
             targets = torch.stack([r["input_ids"][-6:] for r in rows]).to(device)
@@ -551,7 +580,7 @@ def sample_generations(model, arm, prompts=None, tokenizer=None,
 
     - pixel: condition on whole pixels (a trailing partial pixel is dropped
       to keep the grid aligned, matching training), generate
-      ``ceil(max_new_bytes / 3)`` pixels greedily (``do_sample=False``),
+      ``ceil(max_new_bytes / G)`` pixels greedily (``do_sample=False``),
       take the first ``max_new_bytes`` bytes.
     - byte: greedy loop over raw byte ids (256-way head), ``max_new_bytes``
       steps, exact byte count.
@@ -568,11 +597,12 @@ def sample_generations(model, arm, prompts=None, tokenizer=None,
         prompt = bytes(prompt)
         context = prompt[-context_bytes:]
         if arm == "pixel":
-            usable = len(context) - len(context) % 3
+            g = model.config.channels
+            usable = len(context) - len(context) % g
             pixels = torch.tensor(list(context[:usable]), dtype=torch.uint8
-                                  ).reshape(1, -1, 3).float()
+                                  ).reshape(1, -1, g).float()
             generated = model.generate_pixels(
-                pixels, max_new_pixels=-(-max_new_bytes // 3),
+                pixels, max_new_pixels=-(-max_new_bytes // g),
                 do_sample=False, top_k=0)
             new_pixels = generated[0, pixels.shape[1]:]
             # uint8, NOT long: int64 tobytes() emits 8 bytes per element.
@@ -605,6 +635,50 @@ def sample_generations(model, arm, prompts=None, tokenizer=None,
     return samples
 
 
+# --------------------------------------------------------------- trajectory
+
+
+class TrajectoryEvalCallback(transformers.TrainerCallback):
+    """Mid-training held-out eval (Stage-3 Q2 catch-up trajectories).
+
+    Every ``every`` optimizer steps, score the first ``max_windows`` windows
+    of the held-out dataset and APPEND ``{step, bpb, scored_bytes}`` to
+    ``path`` (trajectory.jsonl). The file is an audit trail: never truncated,
+    safe to resume into. The eval subset is the head of the held-out stream —
+    byte-identical across arms — so trajectory points are comparable between
+    arms. Training mode is restored after each score.
+    """
+
+    def __init__(self, every, model, arm, dataset, path, tokenizer=None,
+                 batch_size=1, max_windows=256):
+        self.every = int(every)
+        self.model = model
+        self.arm = arm
+        self.dataset = dataset
+        self.path = Path(path)
+        self.tokenizer = tokenizer
+        self.batch_size = batch_size
+        self.max_windows = max_windows
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if self.every <= 0 or state.global_step % self.every:
+            return
+        was_training = self.model.training
+        result = heldout_bits_per_byte(
+            self.model, self.arm, self.dataset, tokenizer=self.tokenizer,
+            batch_size=self.batch_size,
+            max_windows=min(self.max_windows, len(self.dataset)))
+        if was_training:
+            self.model.train()
+        record = {"step": int(state.global_step), "bpb": result["bpb"],
+                  "scored_bytes": result["scored_bytes"]}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a") as stream:
+            stream.write(json.dumps(record) + "\n")
+        print(f"trajectory step={record['step']} bpb={record['bpb']:.6f} "
+              f"scored_bytes={record['scored_bytes']}", flush=True)
+
+
 # ------------------------------------------------------------------- runs
 
 
@@ -612,15 +686,18 @@ def build_datasets(args, tokenizer):
     if not args.val_data and not args.no_eval:
         raise SystemExit("--val_data is required unless --no_eval")
     train_stream = Path(args.data).expanduser().read_bytes()
-    train = ByteWindowDataset(train_stream, args.block_bytes, args.arm, tokenizer)
+    train = ByteWindowDataset(train_stream, args.block_bytes, args.arm, tokenizer,
+                              group_size=args.group_size)
     val = None
     c4 = None
     if not args.no_eval:
         val_stream = Path(args.val_data).expanduser().read_bytes()
-        val = ByteWindowDataset(val_stream, args.eval_block_bytes, args.arm, tokenizer)
+        val = ByteWindowDataset(val_stream, args.eval_block_bytes, args.arm, tokenizer,
+                                group_size=args.group_size)
         if args.c4_rows and args.c4_path:
             stream = load_c4_stream(args.c4_path, args.c4_rows)
-            c4 = ByteWindowDataset(stream, args.eval_block_bytes, args.arm, tokenizer)
+            c4 = ByteWindowDataset(stream, args.eval_block_bytes, args.arm, tokenizer,
+                                   group_size=args.group_size)
     return train, val, c4
 
 
@@ -671,12 +748,14 @@ def train_arm(args, backbone):
     vocab = 256 if args.arm == "byte" else (
         tokenizer.get_vocab_size() if tokenizer else BPE_VOCAB_SIZE)
     intermediate, target = resolve_intermediate_and_target(
-        args.arm, vocab, backbone, intermediate_override=args.intermediate)
-    max_seq_len = args.block_bytes // 3 if args.arm == "pixel" else args.block_bytes
+        args.arm, vocab, backbone, intermediate_override=args.intermediate,
+        group_size=args.group_size)
+    max_seq_len = (args.block_bytes // args.group_size if args.arm == "pixel"
+                   else args.block_bytes)
     use_cuda = not args.cpu and torch.cuda.is_available()
     dtype = torch.bfloat16 if use_cuda else torch.float32
     model = make_model(args.arm, intermediate, vocab, backbone, max_seq_len,
-                       use_cuda, dtype)
+                       use_cuda, dtype, group_size=args.group_size)
     count = sum(p.numel() for p in model.parameters())
     pin = param_pin(count, target=target)
     print(f"intermediate={intermediate} params={count:,} pin={pin}", flush=True)
@@ -709,6 +788,12 @@ def train_arm(args, backbone):
     args_train = training_args(str(Path(args.output_dir).expanduser()), **kwargs)
     trainer = PixelTrainer(model=model, args=args_train, train_dataset=train,
                            data_collator=ParityCollator())
+    trajectory_path = None
+    if args.eval_every > 0 and val is not None:
+        trajectory_path = Path(args.output_dir).expanduser() / "trajectory.jsonl"
+        trainer.add_callback(TrajectoryEvalCallback(
+            every=args.eval_every, model=model, arm=args.arm, dataset=val,
+            path=trajectory_path, tokenizer=tokenizer, batch_size=args.batch_size))
     t0 = time.perf_counter()
     trainer.train(resume_from_checkpoint=args.resume)
     elapsed = time.perf_counter() - t0
@@ -725,6 +810,7 @@ def train_arm(args, backbone):
 
     report = {
         "arm": args.arm, "seed": args.seed, "steps": args.steps,
+        "group_size": args.group_size,
         "parameters": count, "param_pin": pin,
         "intermediate_size": intermediate, "vocab_size": vocab,
         "block_bytes": args.block_bytes, "batch_size": args.batch_size,
@@ -736,6 +822,7 @@ def train_arm(args, backbone):
         "bytes_per_second": bytes_per_step / max(seconds_per_step, 1e-9),
         "peak_memory_gib": peak_gib,
         "heldout": heldout,
+        "trajectory": str(trajectory_path) if trajectory_path else None,
         "device": "cuda" if use_cuda else "cpu",
         "python": platform.python_version(), "torch": torch.__version__,
         "transformers": transformers.__version__,
@@ -833,8 +920,29 @@ def train_tokenizer(args):
     print(json.dumps(meta), flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(
+class _ValidatingParser(argparse.ArgumentParser):
+    """ArgumentParser that validates Stage-3 invariants at parse time.
+
+    The test suite drives validation through ``parse_args`` (SystemExit on bad
+    input), so the checks live here rather than in ``main``: ``--group-size``
+    must be >= 1, and ``--eval_every`` needs a held-out stream to score against.
+    """
+
+    def parse_args(self, args=None, namespace=None):
+        parsed = super().parse_args(args, namespace)
+        if parsed.group_size < 1:
+            self.error("--group-size must be >= 1")
+        # Trajectory scoring needs held-out windows; skip for the dataset-free
+        # modes (--sample, --train-tokenizer).
+        if (parsed.eval_every > 0 and not parsed.val_data
+                and not parsed.sample and not parsed.train_tokenizer):
+            self.error("--eval_every requires --val_data (trajectory scoring "
+                       "needs held-out windows)")
+        return parsed
+
+
+def build_parser():
+    parser = _ValidatingParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--arm", choices=ARMS, default="pixel")
     parser.add_argument("--seed", type=int, default=42)
@@ -882,7 +990,19 @@ def main():
     parser.add_argument("--resume", default=None)
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument("--mem_floor_gib", type=float, default=4.0)
+    parser.add_argument("--group-size", type=int, default=3,
+                        help="pixel group size G (Stage 3): bytes packed per "
+                             "position; the G=3 default reproduces the "
+                             "historical RGB packing bit-for-bit")
+    parser.add_argument("--eval_every", type=int, default=0,
+                        help="mid-training held-out eval cadence in optimizer "
+                             "steps (0 = off); appends trajectory.jsonl")
     parser.add_argument("--output_dir", required=True)
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
 
     backbone = dict(hidden_size=args.hidden_size, num_hidden_layers=args.layers,

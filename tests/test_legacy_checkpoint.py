@@ -141,7 +141,7 @@ def test_incomplete_current_file_requires_conditional_weights(tmp_path):
     model = PixelForCausalLM(config)
     config.save_pretrained(tmp_path)
     state = model.state_dict()
-    del state["condition_g.weight"]
+    del state["condition_2.weight"]
     save_file(state, tmp_path / "model.safetensors", metadata={"format": "pt"})
     with pytest.raises(ValueError, match="missing attention or channel weights"):
         PixelForCausalLM.from_pretrained(tmp_path)

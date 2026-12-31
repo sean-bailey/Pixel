@@ -42,8 +42,8 @@ class PixelConfig(PretrainedConfig):
         chat_template=DEFAULT_CHAT_TEMPLATE,
         **kwargs,
     ):
-        if channels != 3:
-            raise ValueError("Pixel uses exactly three RGB channels")
+        if channels < 1:
+            raise ValueError("Pixel requires at least one channel (channels >= 1)")
         if hidden_size <= 0 or num_hidden_layers <= 0 or num_attention_heads <= 0:
             raise ValueError("Model dimensions must be positive")
         if hidden_size % num_attention_heads:
@@ -105,19 +105,20 @@ class PixelConfig(PretrainedConfig):
     def param_count(config):
         """Arithmetic trainable-parameter count for the modern architecture.
 
-        Includes the (tiny) tokenizer-free RGB heads and conditional
+        Includes the (tiny) tokenizer-free channel heads and conditional
         embeddings; excludes the optional vision stack. Mirrors
         ``PixelForCausalLM.__init__`` exactly — the test suite pins the two
-        together on a small config.
+        together on a small config. G = ``config.channels``.
         """
         h = config.hidden_size
         layers = config.num_hidden_layers
+        g = config.channels
         head_dim = h // config.num_attention_heads
         kv = h if config.num_key_value_heads is None else config.num_key_value_heads * head_dim
         # Input projection (bias) + per-block norms, QKV, output, SwiGLU.
-        total = 3 * h + h
+        total = g * h + h
         total += layers * (2 * h + h * (h + 2 * kv) + h * h + 3 * h * config.intermediate_size)
         total += h  # final norm
-        total += 3 * (256 * h + 256)  # channel heads (bias)
-        total += 2 * 256 * h  # conditional R/G embeddings
+        total += g * (256 * h + 256)  # channel heads (bias)
+        total += (g - 1) * 256 * h  # conditional embeddings (channel c on c-1)
         return total

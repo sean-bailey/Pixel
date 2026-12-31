@@ -95,8 +95,10 @@ class SwiGLU(nn.Module):
 
 
 class PixelPreTrainedModel(PreTrainedModel):
-    """Shared RGB-channel head, loss and generation for Pixel models.
+    """Shared G-channel head, loss and generation for Pixel models.
 
+    A pixel carries ``config.channels`` (G) bytes; channel c is conditioned on
+    channel c-1 through the ``condition_1 … condition_{G-1}`` embeddings.
     Subclasses provide ``_encode`` (the sequence encoder). The modern model
     (:class:`PixelForCausalLM`) and the preserved pre-modernization architecture
     (:class:`pixel.legacy.PixelLegacyForCausalLM`) differ only there.
@@ -145,9 +147,19 @@ class PixelPreTrainedModel(PreTrainedModel):
             suffix = " or -100" if allow_ignore else ""
             raise ValueError(f"{name} must contain whole bytes in [0, 255]{suffix}")
 
+    def _condition(self, channel):
+        """Conditional embedding applied after choosing channel ``channel``.
+
+        Channel c conditions on channel c-1, so the embedding registered after
+        channel c is ``condition_{c+1}``. The legacy route overrides this to
+        keep its historical ``condition_r``/``condition_g`` names.
+        """
+        return getattr(self, f"condition_{channel + 1}")
+
     def _hidden(self, pixel_values, images=None, image_split=None):
-        if not isinstance(pixel_values, torch.Tensor) or pixel_values.ndim != 3 or pixel_values.shape[-1] != 3:
-            raise ValueError("pixel_values must have shape [batch, sequence, 3]")
+        channels = self.config.channels
+        if not isinstance(pixel_values, torch.Tensor) or pixel_values.ndim != 3 or pixel_values.shape[-1] != channels:
+            raise ValueError(f"pixel_values must have shape [batch, sequence, {channels}]")
         _, length, _ = pixel_values.shape
         if length == 0:
             raise ValueError("pixel_values sequence must not be empty")
@@ -177,7 +189,12 @@ class PixelPreTrainedModel(PreTrainedModel):
         return hidden.index_select(1, indices)
 
     def _channel_logits(self, hidden, rgb_targets=None, greedy_last=False):
-        """Return conditionals under the supplied channels or the greedy R,G choices."""
+        """Return conditionals under the supplied channels or the greedy choices.
+
+        Chain-rule loop: channel c is scored from the hidden state accumulated
+        with the conditionals of channels < c. For G=3 this reproduces the
+        original red→green→blue formula op-for-op (bit-identical).
+        """
         def channel_choice(scores, channel):
             if rgb_targets is None:
                 return scores.argmax(-1)
@@ -186,13 +203,15 @@ class PixelPreTrainedModel(PreTrainedModel):
                 return torch.cat((observed, scores[:, -1:].argmax(-1)), dim=1)
             return observed
 
-        red = self.channel_heads[0](hidden)
-        r = channel_choice(red, 0)
-        green_hidden = hidden + self.condition_r(r)
-        green = self.channel_heads[1](green_hidden)
-        g = channel_choice(green, 1)
-        blue = self.channel_heads[2](green_hidden + self.condition_g(g))
-        return torch.stack((red, green, blue), dim=-2)
+        channels = self.config.channels
+        logits = []
+        accumulated = hidden
+        for channel in range(channels):
+            scores = self.channel_heads[channel](accumulated)
+            logits.append(scores)
+            if channel + 1 < channels:
+                accumulated = accumulated + self._condition(channel)(channel_choice(scores, channel))
+        return torch.stack(logits, dim=-2)
 
     def forward(self, pixel_values=None, labels=None, images=None, image_split=None, **kwargs):
         """Logits at position t predict pixel t+1.
@@ -214,7 +233,8 @@ class PixelPreTrainedModel(PreTrainedModel):
         if labels is None:
             return CausalLMOutput(logits=self._channel_logits(hidden))
         if not isinstance(labels, torch.Tensor) or labels.shape != pixel_values.shape:
-            raise ValueError("labels must have the same [batch, sequence, 3] shape as pixel_values")
+            raise ValueError(
+                f"labels must have the same [batch, sequence, {self.config.channels}] shape as pixel_values")
         self._validate_bytes(labels, "labels", allow_ignore=True)
         targets = labels[:, 1:].long()
         observed = targets != -100
@@ -255,13 +275,18 @@ class PixelPreTrainedModel(PreTrainedModel):
             raise ValueError("generation context with images exceeds max_position_embeddings")
         h = self._encode(context[:, -self.config.max_position_embeddings:],
                          images=images, image_split=image_split)[:, -1]
+        channels = self.config.channels
         k = 0 if known is None else known.size(1)
-        r = known[:, 0] if k else self._sample(self.channel_heads[0](h), temperature, top_k, do_sample)
-        h = h + self.condition_r(r)
-        g = known[:, 1] if k >= 2 else self._sample(self.channel_heads[1](h), temperature, top_k, do_sample)
-        h = h + self.condition_g(g)
-        b = self._sample(self.channel_heads[2](h), temperature, top_k, do_sample)
-        return torch.stack((r, g, b), dim=-1).to(context.dtype).unsqueeze(1)
+        pixel = []
+        for channel in range(channels):
+            if channel < k:
+                value = known[:, channel]
+            else:
+                value = self._sample(self.channel_heads[channel](h), temperature, top_k, do_sample)
+            pixel.append(value)
+            if channel + 1 < channels:
+                h = h + self._condition(channel)(value)
+        return torch.stack(pixel, dim=-1).to(context.dtype).unsqueeze(1)
 
     @contextmanager
     def _generation_mode(self):
@@ -277,8 +302,8 @@ class PixelPreTrainedModel(PreTrainedModel):
     def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40,
                         do_sample=True, images=None, image_split=None):
         steps, temperature, top_k = self._generation_options(max_new_pixels, temperature, top_k)
-        if not isinstance(pixel_values, torch.Tensor) or pixel_values.ndim not in (2, 3) or pixel_values.shape[-1] != 3:
-            raise ValueError("prompt must have shape [sequence, 3] or [batch, sequence, 3]")
+        if not isinstance(pixel_values, torch.Tensor) or pixel_values.ndim not in (2, 3) or pixel_values.shape[-1] != self.config.channels:
+            raise ValueError(f"prompt must have shape [sequence, {self.config.channels}] or [batch, sequence, {self.config.channels}]")
         out = pixel_values.unsqueeze(0) if pixel_values.ndim == 2 else pixel_values
         if not out.size(1):
             raise ValueError("a nonempty prompt is required")
@@ -297,11 +322,12 @@ class PixelPreTrainedModel(PreTrainedModel):
     def generate_text(self, prompt, max_new_pixels=64, temperature=0.8,
                       top_k=40, do_sample=True, trim_padding=False,
                       images=None, image_split=None):
-        """Append up to 3 * max_new_pixels sampled bytes before optional NUL trimming.
+        """Append up to G * max_new_pixels sampled bytes before optional NUL trimming.
 
         Preserve all prompt bytes. For incomplete pixels, supply the already-known
-        channels as conditions. A one- or two-byte prompt has no complete preceding
-        pixel, so use a single zero RGB context as an explicit start convention.
+        channels as conditions. A prompt shorter than one pixel has no complete
+        preceding pixel, so use a single zero G-byte context as an explicit start
+        convention.
         """
         if not isinstance(prompt, str):
             raise TypeError("prompt must be str")
@@ -311,9 +337,10 @@ class PixelPreTrainedModel(PreTrainedModel):
             return prompt
         if not raw:
             raise ValueError("a nonempty prompt is required")
+        channels = self.config.channels
         device = self.input_projection.weight.device
-        split = len(raw) // 3 * 3
-        context = torch.tensor(list(raw[:split] or bytes(3)), dtype=torch.uint8, device=device).reshape(1, -1, 3)
+        split = len(raw) // channels * channels
+        context = torch.tensor(list(raw[:split] or bytes(channels)), dtype=torch.uint8, device=device).reshape(1, -1, channels)
         remainder = len(raw) - split
         known = torch.tensor(list(raw[split:]), dtype=torch.long, device=device).reshape(1, remainder)
         generated = []
@@ -327,7 +354,7 @@ class PixelPreTrainedModel(PreTrainedModel):
                                          images=images, image_split=img_split)
                 generated.append(pixel)
                 context = torch.cat((context[:, -self.config.max_position_embeddings:], pixel), dim=1)
-        continuation = torch.cat(generated, dim=1).flatten()[remainder:remainder + 3 * steps]
+        continuation = torch.cat(generated, dim=1).flatten()[remainder:remainder + channels * steps]
         tail = bytes(continuation.tolist())
         if trim_padding:
             tail = tail.rstrip(b"\0")
@@ -394,9 +421,11 @@ class PixelBlock(nn.Module):
 
 
 class PixelForCausalLM(PixelPreTrainedModel):
-    """Autoregressive RGB-byte LM with a chain-rule conditional channel head.
+    """Autoregressive byte LM with a chain-rule conditional channel head.
 
-    p(R,G,B|context) = p(R|context) p(G|context,R) p(B|context,R,G).
+    A pixel carries G = ``config.channels`` bytes; the factorization is
+    p(c0..c_{G-1}|context) = prod_c p(c_i | context, c_<i). G=3 reproduces the
+    original RGB factorization p(R,G,B|context) exactly.
 
     Phase 1 architecture: RoPE positions, RMSNorm, SwiGLU MLP and optional
     grouped-query attention. The pre-modernization architecture is preserved in
@@ -407,13 +436,16 @@ class PixelForCausalLM(PixelPreTrainedModel):
         super().__init__(config)
         _assert_rope_unscaled(config)
         h = config.hidden_size
-        self.input_projection = nn.Linear(3, h)
+        g = config.channels
+        self.input_projection = nn.Linear(g, h)
         self.blocks = nn.ModuleList(PixelBlock(config) for _ in range(config.num_hidden_layers))
         self.norm = RMSNorm(h, eps=config.rms_norm_eps)
-        self.channel_heads = nn.ModuleList(nn.Linear(h, 256) for _ in range(3))
+        self.channel_heads = nn.ModuleList(nn.Linear(h, 256) for _ in range(g))
         self.gradient_checkpointing = False
-        self.condition_r = nn.Embedding(256, h)
-        self.condition_g = nn.Embedding(256, h)
+        # Registration order must match the pre-generalization model for G=3
+        # (condition_r then condition_g) so seeded init stays bit-identical.
+        for channel in range(g - 1):
+            setattr(self, f"condition_{channel + 1}", nn.Embedding(256, h))
         if config.use_vision:
             from .projector import Projector
             from .vision import ViTEncoder

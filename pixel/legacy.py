@@ -28,9 +28,14 @@ _CONVERTED_KEY = re.compile(
     r"(?:pixel\.)?(?:position\.weight|blocks\.\d+\.norm[12]\.bias)"
 )
 _REQUIRED_MODERN = re.compile(
-    r"(?:pixel\.)?(?:condition_[rg]\.weight|norm\.weight|blocks\.\d+\.(?:qkv|out_proj)\.(?:weight|bias)"
+    r"(?:pixel\.)?(?:condition_(?:[rg]|\d+)\.weight|norm\.weight|blocks\.\d+\.(?:qkv|out_proj)\.(?:weight|bias)"
     r"|blocks\.\d+\.norm[12]\.weight|blocks\.\d+\.mlp\.(?:gate_proj|up_proj|down_proj)\.weight)"
 )
+# Stale G=3 checkpoints saved before the group-size generalization carry
+# condition_r/condition_g; the modern model registers condition_1/condition_2.
+_STALE_CONDITIONAL = re.compile(r"(?:pixel\.)?condition_[rg]\.weight")
+_STALE_TO_NUMBERED = {"condition_r.weight": "condition_1.weight",
+                      "condition_g.weight": "condition_2.weight"}
 # Only these exact layer-local names changed in the original Pixel implementation.
 _RENAMES = {
     "n1.weight": "norm1.weight", "n1.bias": "norm1.bias",
@@ -108,6 +113,10 @@ class PixelLegacyForCausalLM(PixelPreTrainedModel):
 
     def __init__(self, config):
         super().__init__(config)
+        if config.channels != 3:
+            raise ValueError(
+                "PixelLegacyForCausalLM preserves the original RGB architecture only; "
+                "train new group sizes with pixel.modeling_pixel.PixelForCausalLM")
         h = config.hidden_size
         self.input_projection = nn.Linear(3, h)
         self.position = nn.Embedding(config.max_position_embeddings, h)
@@ -117,6 +126,10 @@ class PixelLegacyForCausalLM(PixelPreTrainedModel):
         self.condition_r = nn.Embedding(256, h)
         self.condition_g = nn.Embedding(256, h)
         self.post_init()
+
+    def _condition(self, channel):
+        """Historical names: the frozen route keeps condition_r/condition_g."""
+        return self.condition_r if channel == 0 else self.condition_g
 
     def _encode(self, pixel_values, images=None, image_split=None):
         if images is not None:
@@ -131,12 +144,65 @@ class PixelLegacyForCausalLM(PixelPreTrainedModel):
         return self.norm(x)
 
 
+_FILE_OPTIONS = {"cache_dir", "revision", "subfolder", "token", "local_files_only", "force_download",
+                 "proxies", "use_auth_token", "variant", "use_safetensors", "config", "state_dict",
+                 "_commit_hash", "trust_remote_code"}
+
+
 def _contains_legacy(keys):
     return any(_LEGACY_KEY.fullmatch(key) for key in keys)
 
 
 def _contains_converted_legacy(keys):
     return any(_CONVERTED_KEY.fullmatch(key) for key in keys)
+
+
+def _contains_stale_conditional(keys):
+    return any(_STALE_CONDITIONAL.fullmatch(key) for key in keys)
+
+
+def _read_local_state(source, kwargs):
+    """Every tensor of a local checkpoint (in-memory dict, single or sharded file)."""
+    state = kwargs.get("state_dict")
+    if state is not None:
+        return dict(state)
+    path = Path(source) / (kwargs.get("subfolder") or "")
+    single = path / "model.safetensors"
+    if single.is_file():
+        with safe_open(single, framework="pt", device="cpu") as weights:
+            return {key: weights.get_tensor(key) for key in weights.keys()}
+    index = path / "model.safetensors.index.json"
+    if index.is_file():
+        weight_map = json.loads(index.read_text(encoding="utf8"))["weight_map"]
+        tensors = {}
+        for shard in sorted(set(weight_map.values())):
+            with safe_open(path / shard, framework="pt", device="cpu") as weights:
+                for key, name in weight_map.items():
+                    if name == shard:
+                        tensors[key] = weights.get_tensor(key)
+        return tensors
+    return None
+
+
+def _load_migrated(native_loader, source, kwargs):
+    """Strictly migrate a stale G=3 checkpoint (condition_r/condition_g keys).
+
+    The r/g names are renamed to the numbered condition_1/condition_2 keys and
+    the result must load with zero missing/unexpected keys — no partial state.
+    """
+    cfg = PixelConfig.from_pretrained(source)
+    if cfg.channels != 3:
+        raise ValueError("stale condition_r/condition_g checkpoints are RGB-only; "
+                         "retrain or convert group sizes other than 3")
+    state = _read_local_state(source, kwargs)
+    renamed = {_STALE_TO_NUMBERED.get(key, key): tensor for key, tensor in state.items()}
+    options = {k: v for k, v in kwargs.items() if k not in _FILE_OPTIONS}
+    options.pop("ignore_mismatched_sizes", None)
+    options.pop("key_mapping", None)
+    model, info = native_loader(None, config=cfg, state_dict=renamed,
+                                output_loading_info=True, **options)
+    _raise_on_incomplete(info)
+    return model, info
 
 
 def _local_header_keys(source, kwargs):
@@ -166,10 +232,7 @@ def _raise_on_incomplete(info):
 def _load_legacy(native_loader, source, model_args, kwargs):
     # First read the *original* architecture strictly. HF's public loader supports
     # both sharded safetensors and the binary formats allowed by the installed HF.
-    file_options = {"cache_dir", "revision", "subfolder", "token", "local_files_only", "force_download",
-                    "proxies", "use_auth_token", "variant", "use_safetensors", "config", "state_dict",
-                    "_commit_hash", "trust_remote_code"}
-    options = {k: v for k, v in kwargs.items() if k in file_options}
+    options = {k: v for k, v in kwargs.items() if k in _FILE_OPTIONS}
     legacy, info = _LegacyReader.from_pretrained(source, **options, torch_dtype="auto", output_loading_info=True)
     _raise_on_incomplete(info)
     cfg = PixelConfig.from_dict(legacy.config.to_dict())
@@ -188,7 +251,7 @@ def _load_legacy(native_loader, source, model_args, kwargs):
     del legacy
     # The converted weights are already in memory. A Hub/path argument alongside a
     # state_dict is disallowed by current Transformers. Keep placement/dtype settings.
-    destination_options = {k: v for k, v in kwargs.items() if k not in file_options}
+    destination_options = {k: v for k, v in kwargs.items() if k not in _FILE_OPTIONS}
     destination_options.pop("ignore_mismatched_sizes", None)
     destination_options.pop("key_mapping", None)
     model, loading = PixelLegacyForCausalLM.from_pretrained(
@@ -214,6 +277,9 @@ def load_pixel_checkpoint(native_loader, pretrained_model_name_or_path=None, *mo
         model, info = _load_legacy(native_loader, source, model_args, kwargs)
     elif keys is not None and _contains_converted_legacy(keys):
         model, info = _load_converted(source, kwargs)
+    elif keys is not None and _contains_stale_conditional(keys):
+        # Pre-generalization modern checkpoint: condition_r/condition_g keys.
+        model, info = _load_migrated(native_loader, source, kwargs)
     else:
         model, info = native_loader(source, *model_args, output_loading_info=True, **kwargs)
         unexpected = info.get("unexpected_keys", ())

@@ -1,0 +1,46 @@
+{
+  "arm": "pixel",
+  "seed": 42,
+  "steps": 2000,
+  "group_size": 8,
+  "parameters": 1000036352,
+  "param_pin": {
+    "count": 1000036352,
+    "target": 1000036352,
+    "deviation": 0.0,
+    "tolerance": 0.005,
+    "within_tolerance": true
+  },
+  "intermediate_size": 8044,
+  "vocab_size": 32000,
+  "block_bytes": 3072,
+  "batch_size": 2,
+  "grad_accum": 4,
+  "bytes_per_step": 24576,
+  "learning_rate": 0.0003,
+  "weight_decay": 0.01,
+  "warmup_steps": 100,
+  "optimizer": "adamw_bnb_8bit",
+  "elapsed_seconds": 1521.8626681599999,
+  "seconds_per_step": 0.7609313340799999,
+  "bytes_per_second": 32297.263759960006,
+  "peak_memory_gib": 5.966038703918457,
+  "heldout": {
+    "fineweb": {
+      "bpb": 3.337546432387695,
+      "windows": 629,
+      "scored_bytes": 961112
+    },
+    "suffix": {
+      "suffix_correct": 0,
+      "suffix_total": 629,
+      "suffix_accuracy": 0.0
+    }
+  },
+  "trajectory": null,
+  "device": "cuda",
+  "python": "3.12.3",
+  "torch": "2.14.1+cu130",
+  "transformers": "5.27.1",
+  "output_dir": "/home/seanbailey/pixel-runs/group-size/pixel-g8"
+}

@@ -198,7 +198,7 @@ compared against the recorded Stage-2 8B G3 number (2.604 bpb). ~4–5 h per run
 
 | phase | run | arm | G | seed | steps | params | bpb FW | bpb C4 | suffix | s/step | started | rc |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| — | — | — | — | — | — | — | — | — | — | — | — | — |
+| A | pixel-g3 | pixel | 3 | 42 | 2000 | 999,992,064 | 2.634 | — | 0.00% | 2.14 | Dec 31 10:56 | 0 |
 
 ### 9.1 Launch log
 

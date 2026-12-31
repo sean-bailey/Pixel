@@ -1,6 +1,7 @@
 # Group-Size & Budget Parity Plan (Stage 3)
 
-Status: DRAFT — awaiting green light to begin engineering phase.
+Status: EXECUTION — engineering complete (§4.1–4.6; tests green on Mac and Spark);
+Phase A chain running on Spark since 2026-12-31T10:56:27 EST (launch #2, see §9.1).
 Supersedes: nothing; `full_parity_project_plan.md` §1–§10 (Stage 1–2) stays as the
 historical record. This plan answers two critiques of the Stage-2 verdict raised by
 Aris Lazaridis and tests whether the pixel factorization has a better group size
@@ -224,6 +225,28 @@ runs use FineWeb val + suffix only. Seed 42, Phase A 7 arms x 2,000 steps,
 1B config (hidden 2048 / layers 16 / heads 16 / kv 8), per-arm intermediates:
 pixel-G3->8097, G4->8086, G6->8065, G8->8044, G12->8001, byte->8113, bpe->6790.
 First telemetry: pixel-g3 at 2.09-2.24 s/it, GPU 95%.
+
+### 9.2 Phase C 8B pin table (pre-solved 2026-12-31, Mac)
+
+Target = the Stage-2 8B GOAL config: hidden 4096 / layers 32 / heads 32 / kv 8 /
+intermediate 14336 = **6,984,848,128 params** (pixel G=3) — the exact model that
+produced the recorded 2.604 bpb, so Phase C compares against a true like-for-like
+anchor. Solver `solve_stage3_pins_8b.py` (Mac, repo closed-form counters); slope
+393,216 params per intermediate unit (layers x 3 x hidden; G- and vocab-independent).
+
+| arm | G | intermediate | params | dev % | within ±0.5% |
+|---|---|---|---|---|---|
+| pixel-G3 | 3 | 14,336 | 6,984,848,128 | +0.000% | Y |
+| pixel-G4 | 4 | 14,331 | 6,984,983,552 | +0.002% | Y |
+| pixel-G6 | 6 | 14,320 | 6,984,861,184 | +0.000% | Y |
+| pixel-G8 | 8 | 14,309 | 6,984,738,816 | -0.002% | Y |
+| pixel-G12 | 12 | 14,288 | 6,984,887,296 | +0.001% | Y |
+| byte (vocab 256) | — | 14,344 | 6,984,830,976 | -0.000% | Y |
+| bpe-32k (vocab 32000) | — | 13,683 | 6,984,962,048 | +0.002% | Y |
+
+Anchor check: pixel G=3 @ 14336 reproduces 6,984,848,128 exactly (delta 0).
+Phase C uses only winning-G + G3 (§5), so two pins suffice; the full table is
+pre-solved so the winning arm's pin is ready the moment Gate A fires.
 
 ## 10. Risks & mitigations
 

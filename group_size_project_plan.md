@@ -199,6 +199,32 @@ compared against the recorded Stage-2 8B G3 number (2.604 bpb). ~4–5 h per run
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | — | — | — | — | — | — | — | — | — | — | — | — | — |
 
+### 9.1 Launch log
+
+Launch #1 — 2026-12-30T23:53:26 EST via `systemd-run --user --unit=pixel-s3-full`.
+pixel-g3 started (intermediate=8097, params=999,992,064, pin deviation 0.0,
+~2.1 s/step) but the process died ~23:58 EST with no recorded cause: no OOM
+record, no traceback, no systemd exit event (SIGKILL-class signature; the
+9,020-byte log freeze is a stderr block-buffer artifact, not the death time).
+Spark subsequently hard-reset twice on Dec 31 (07:42, 08:09 EST — `last -x`
+shows no clean shutdown; PCIe AER correctable errors on the NVIDIA device at
+boot). No results JSON was written; the chain is fully resumable. Root cause
+of the 23:58 death remains UNRESOLVED — machine-level event suspected.
+
+Launch #2 — 2026-12-31T10:56:27 EST, same unit name (unit was "could not be
+found" after the reboots, so a direct relaunch; no reset-failed needed).
+Pre-relaunch fixes deployed: (a) `pick_winner.py` patched to the `pixel-g{g}`
+directory contract (was `-s42`), re-validated on Spark by 7/7 synthetic
+Gate-A scenarios (clear winner, G3-dominant, G4 tie-break, non-G4 tie,
+hairline 0.021 pass, hairline 0.019 fail, missing-result abort); (b) preflight
+green — repo clean at 63594e0, data 951.9 MB train / 967 KB val, bpe-32k
+tokenizer intact, 118 GiB RAM free, GPU idle, 1.1 TB disk free.
+C4 metric DISABLED at launch (NAS `/mnt/nas18` still offline after reboots);
+runs use FineWeb val + suffix only. Seed 42, Phase A 7 arms x 2,000 steps,
+1B config (hidden 2048 / layers 16 / heads 16 / kv 8), per-arm intermediates:
+pixel-G3->8097, G4->8086, G6->8065, G8->8044, G12->8001, byte->8113, bpe->6790.
+First telemetry: pixel-g3 at 2.09-2.24 s/it, GPU 95%.
+
 ## 10. Risks & mitigations
 
 1. **Conditional-chain generalization breaks G=3 equivalence.** Mitigation: §4.2

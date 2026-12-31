@@ -13,3 +13,5 @@
 [s3] 2026-12-31T14:04:22-05:00 SKIP pixel-g3 (results already present)
 [s3] 2026-12-31T14:04:22-05:00 SKIP pixel-g4 (results already present)
 [s3] 2026-12-31T14:04:22-05:00 START pixel-g6 arm=pixel G=6 inter=8065 steps=2000 eval_every=0 warmup=100 batch=2 accum=4
+[s3] 2026-12-31T14:44:07-05:00 END pixel-g6 rc=0
+[s3] 2026-12-31T14:44:07-05:00 START pixel-g8 arm=pixel G=8 inter=8044 steps=2000 eval_every=0 warmup=100 batch=2 accum=4

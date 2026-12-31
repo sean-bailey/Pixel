@@ -199,6 +199,7 @@ compared against the recorded Stage-2 8B G3 number (2.604 bpb). ~4–5 h per run
 | phase | run | arm | G | seed | steps | params | bpb FW | bpb C4 | suffix | s/step | started | rc |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | A | pixel-g3 | pixel | 3 | 42 | 2000 | 999,992,064 | 2.634 | — | 0.00% | 2.14 | Dec 31 10:56 | 0 |
+| A | pixel-g4 | pixel | 4 | 42 | 2000 | 999,961,600 | 2.914 | — | 0.00% | 1.28 | Dec 31 12:08 | 0 |
 
 ### 9.1 Launch log
 
@@ -225,6 +226,18 @@ runs use FineWeb val + suffix only. Seed 42, Phase A 7 arms x 2,000 steps,
 1B config (hidden 2048 / layers 16 / heads 16 / kv 8), per-arm intermediates:
 pixel-G3->8097, G4->8086, G6->8065, G8->8044, G12->8001, byte->8113, bpe->6790.
 First telemetry: pixel-g3 at 2.09-2.24 s/it, GPU 95%.
+
+Launch #3 — 2026-12-31T14:04:22 EST, same unit name (unit "could not be found"
+after the reboot; direct relaunch, no reset-failed needed). Cause of death:
+Spark hard-rebooted at 12:53 EST (`last -x`: boot Thu Dec 31 12:53; uptime 1:04
+at 13:58 — third reboot of the day after the 07:42 crash and 08:09 boot), 40
+seconds after `START pixel-g6` at 12:52:20, killing the chain mid-Phase-A. No
+training process survived; GPU idle; g6 directory empty; nothing lost beyond
+the aborted g6 attempt (no results JSON had been written). Preflight green
+before relaunch: 1.1 TB disk free, train 951,861,960 B / val 966,975 B,
+bpe-32k tokenizer intact. Chain skipped pixel-g3 and pixel-g4 (results
+present) and resumed at pixel-g6 (inter=8065). Completed arms so far:
+pixel-g3 (2.634 bpb FW), pixel-g4 (2.914 bpb FW).
 
 ### 9.2 Phase C 8B pin table (pre-solved 2026-12-31, Mac)
 

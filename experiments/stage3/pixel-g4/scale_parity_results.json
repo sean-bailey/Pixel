@@ -1,0 +1,46 @@
+{
+  "arm": "pixel",
+  "seed": 42,
+  "steps": 2000,
+  "group_size": 4,
+  "parameters": 999961600,
+  "param_pin": {
+    "count": 999961600,
+    "target": 999961600,
+    "deviation": 0.0,
+    "tolerance": 0.005,
+    "within_tolerance": true
+  },
+  "intermediate_size": 8086,
+  "vocab_size": 32000,
+  "block_bytes": 3072,
+  "batch_size": 2,
+  "grad_accum": 4,
+  "bytes_per_step": 24576,
+  "learning_rate": 0.0003,
+  "weight_decay": 0.01,
+  "warmup_steps": 100,
+  "optimizer": "adamw_bnb_8bit",
+  "elapsed_seconds": 2566.1299486689986,
+  "seconds_per_step": 1.2830649743344993,
+  "bytes_per_second": 19154.13520873882,
+  "peak_memory_gib": 6.0707197189331055,
+  "heldout": {
+    "fineweb": {
+      "bpb": 2.9142478505265372,
+      "windows": 629,
+      "scored_bytes": 963628
+    },
+    "suffix": {
+      "suffix_correct": 0,
+      "suffix_total": 629,
+      "suffix_accuracy": 0.0
+    }
+  },
+  "trajectory": null,
+  "device": "cuda",
+  "python": "3.12.3",
+  "torch": "2.14.1+cu130",
+  "transformers": "5.27.1",
+  "output_dir": "/home/seanbailey/pixel-runs/group-size/pixel-g4"
+}

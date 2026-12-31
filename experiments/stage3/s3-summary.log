@@ -17,3 +17,5 @@
 [s3] 2026-12-31T14:44:07-05:00 START pixel-g8 arm=pixel G=8 inter=8044 steps=2000 eval_every=0 warmup=100 batch=2 accum=4
 [s3] 2026-12-31T15:09:44-05:00 END pixel-g8 rc=0
 [s3] 2026-12-31T15:09:44-05:00 START pixel-g12 arm=pixel G=12 inter=8001 steps=2000 eval_every=0 warmup=100 batch=2 accum=4
+[s3] 2026-12-31T15:34:17-05:00 END pixel-g12 rc=0
+[s3] 2026-12-31T15:34:17-05:00 START byte arm=byte G=1 inter=8113 steps=2000 eval_every=0 warmup=100 batch=2 accum=4

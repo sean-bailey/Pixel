@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-31T20:11:45.426227+00:00",
+  "generated": "2026-12-31T20:36:52.356758+00:00",
   "gate_a": null,
   "arms": {
     "pixel-g3": {
@@ -88,6 +88,28 @@
       "pin_ok": true,
       "pin_deviation": 0.0,
       "started": "2026-12-31T14:44:07-05:00",
+      "rc": 0
+    },
+    "pixel-g12": {
+      "phase": "A",
+      "run": "pixel-g12",
+      "arm": "pixel",
+      "G": 12,
+      "seed": 42,
+      "steps": 2000,
+      "params": 1000012800,
+      "bpb_fw": 3.4630677388046176,
+      "bpb_c4": null,
+      "suffix": 0.0,
+      "s_per_step": 0.7287188328379998,
+      "peak_mem_gib": 5.9445037841796875,
+      "bytes_per_second": 33724.94148983171,
+      "intermediate": 8001,
+      "vocab": 32000,
+      "elapsed_seconds": 1457.4376656759996,
+      "pin_ok": true,
+      "pin_deviation": 0.0,
+      "started": "2026-12-31T15:09:44-05:00",
       "rc": 0
     }
   },

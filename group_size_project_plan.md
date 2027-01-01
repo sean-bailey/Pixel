@@ -204,6 +204,7 @@ compared against the recorded Stage-2 8B G3 number (2.604 bpb). ~4–5 h per run
 | A | pixel-g8 | pixel | 8 | 42 | 2000 | 1,000,036,352 | 3.338 | — | 0.00% | 0.76 | Dec 31 14:44 | 0 |
 | A | pixel-g12 | pixel | 12 | 42 | 2000 | 1,000,012,800 | 3.463 | — | 0.00% | 0.73 | Dec 31 15:09 | 0 |
 | A | byte | byte | 1 | 42 | 2000 | 999,983,104 | 1.620 | — | 13.20% | 6.44 | Dec 31 15:34 | 0 |
+| A | bpe | bpe | 1 | 42 | 2000 | 999,950,336 | 2.176 | — | 0.16% | 1.15 | Dec 31 19:16 | 0 |
 
 ### 9.1 Launch log
 
@@ -264,6 +265,16 @@ anchor. Solver `solve_stage3_pins_8b.py` (Mac, repo closed-form counters); slope
 Anchor check: pixel G=3 @ 14336 reproduces 6,984,848,128 exactly (delta 0).
 Phase C uses only winning-G + G3 (§5), so two pins suffice; the full table is
 pre-solved so the winning arm's pin is ready the moment Gate A fires.
+
+### 9.3 Gate A verdict (2026-12-31 19:57 EST)
+
+`gate_a.json` written by the chain after bpe landed: `winning_g = 4`
+(2.914 bpb — best of {4, 6, 8, 12}, but still 0.281 bpb WORSE than G3's
+2.634), `gate_margin = 0.02`, `tie_eps = 0.002`, **`gate_a_pass = false`**,
+`phase_c = skip`, Q1 = "G=3 stands". No G beats G3 by >0.02 bpb at
+steps-matched 1B / 2,000 steps, so Phase C (8B confirmation) is skipped;
+Phase B (catch-up trajectories, 4 arms x 12,000 steps, eval every 2,000)
+runs unconditionally — started 19:57:01 EST with pb-pixel-g3.
 
 ## 10. Risks & mitigations
 

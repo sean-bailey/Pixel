@@ -1,6 +1,22 @@
 {
-  "generated": "2027-01-01T00:19:45.956832+00:00",
-  "gate_a": null,
+  "generated": "2027-01-01T01:00:21.237050+00:00",
+  "gate_a": {
+    "fineweb_bpb": {
+      "3": 2.633670991455542,
+      "4": 2.9142478505265372,
+      "6": 3.2359896954670115,
+      "8": 3.337546432387695,
+      "12": 3.4630677388046176
+    },
+    "g3_bpb": 2.633670991455542,
+    "winning_g": 4,
+    "winning_g_bpb": 2.9142478505265372,
+    "gate_margin": 0.02,
+    "tie_eps": 0.002,
+    "gate_a_pass": false,
+    "phase_c": "skip",
+    "q1": "G=3 stands"
+  },
   "arms": {
     "pixel-g3": {
       "phase": "A",
@@ -132,6 +148,28 @@
       "pin_ok": true,
       "pin_deviation": 0.0,
       "started": "2026-12-31T15:34:17-05:00",
+      "rc": 0
+    },
+    "bpe": {
+      "phase": "A",
+      "run": "bpe",
+      "arm": "bpe",
+      "G": 1,
+      "seed": 42,
+      "steps": 2000,
+      "params": 999950336,
+      "bpb_fw": 2.176055997486974,
+      "bpb_c4": null,
+      "suffix": 0.001589825119236884,
+      "s_per_step": 1.1526736312624999,
+      "peak_mem_gib": 7.904239177703857,
+      "bytes_per_second": 21320.86597060645,
+      "intermediate": 6790,
+      "vocab": 32000,
+      "elapsed_seconds": 2305.3472625249997,
+      "pin_ok": true,
+      "pin_deviation": 0.0,
+      "started": "2026-12-31T19:16:32-05:00",
       "rc": 0
     }
   },

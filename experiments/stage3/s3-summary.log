@@ -21,3 +21,26 @@
 [s3] 2026-12-31T15:34:17-05:00 START byte arm=byte G=1 inter=8113 steps=2000 eval_every=0 warmup=100 batch=2 accum=4
 [s3] 2026-12-31T19:16:32-05:00 END byte rc=0
 [s3] 2026-12-31T19:16:32-05:00 START bpe arm=bpe G=1 inter=6790 steps=2000 eval_every=0 warmup=100 batch=2 accum=4
+[s3] 2026-12-31T19:57:01-05:00 END bpe rc=0
+[s3] 2026-12-31T19:57:01-05:00 ===== GATE A: winner selection =====
+{
+  "fineweb_bpb": {
+    "3": 2.633670991455542,
+    "4": 2.9142478505265372,
+    "6": 3.2359896954670115,
+    "8": 3.337546432387695,
+    "12": 3.4630677388046176
+  },
+  "g3_bpb": 2.633670991455542,
+  "winning_g": 4,
+  "winning_g_bpb": 2.9142478505265372,
+  "gate_margin": 0.02,
+  "tie_eps": 0.002,
+  "gate_a_pass": false,
+  "phase_c": "skip",
+  "q1": "G=3 stands"
+}
+[s3] 2026-12-31T19:57:01-05:00 Gate A FAIL: no G beats G3 by >0.02 bpb -> Q1 'G=3 stands', Phase C skipped
+[s3] 2026-12-31T19:57:01-05:00 Phase B racing pixel-G3 vs pixel-G4 (inter=8086) + byte + bpe
+[s3] 2026-12-31T19:57:01-05:00 ===== PHASE B: catch-up trajectories (4 arms x 12000 steps, eval every 2000) =====
+[s3] 2026-12-31T19:57:01-05:00 START pb-pixel-g3 arm=pixel G=3 inter=8097 steps=12000 eval_every=2000 warmup=600 batch=2 accum=4

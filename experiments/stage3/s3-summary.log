@@ -44,3 +44,5 @@
 [s3] 2026-12-31T19:57:01-05:00 Phase B racing pixel-G3 vs pixel-G4 (inter=8086) + byte + bpe
 [s3] 2026-12-31T19:57:01-05:00 ===== PHASE B: catch-up trajectories (4 arms x 12000 steps, eval every 2000) =====
 [s3] 2026-12-31T19:57:01-05:00 START pb-pixel-g3 arm=pixel G=3 inter=8097 steps=12000 eval_every=2000 warmup=600 batch=2 accum=4
+[s3] 2027-01-01T02:58:48-05:00 END pb-pixel-g3 rc=0
+[s3] 2027-01-01T02:58:48-05:00 START pb-pixel-g4 arm=pixel G=4 inter=8086 steps=12000 eval_every=2000 warmup=600 batch=2 accum=4

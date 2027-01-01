@@ -1,0 +1,46 @@
+{
+  "arm": "pixel",
+  "seed": 42,
+  "steps": 12000,
+  "group_size": 3,
+  "parameters": 999992064,
+  "param_pin": {
+    "count": 999992064,
+    "target": 999992064,
+    "deviation": 0.0,
+    "tolerance": 0.005,
+    "within_tolerance": true
+  },
+  "intermediate_size": 8097,
+  "vocab_size": 32000,
+  "block_bytes": 3072,
+  "batch_size": 2,
+  "grad_accum": 4,
+  "bytes_per_step": 24576,
+  "learning_rate": 0.0003,
+  "weight_decay": 0.01,
+  "warmup_steps": 600,
+  "optimizer": "adamw_bnb_8bit",
+  "elapsed_seconds": 25240.653061826997,
+  "seconds_per_step": 2.1033877551522497,
+  "bytes_per_second": 11684.008305078829,
+  "peak_memory_gib": 6.156829833984375,
+  "heldout": {
+    "fineweb": {
+      "bpb": 2.0615725328292753,
+      "windows": 629,
+      "scored_bytes": 964257
+    },
+    "suffix": {
+      "suffix_correct": 0,
+      "suffix_total": 629,
+      "suffix_accuracy": 0.0
+    }
+  },
+  "trajectory": "/home/seanbailey/pixel-runs/group-size/pb-pixel-g3/trajectory.jsonl",
+  "device": "cuda",
+  "python": "3.12.3",
+  "torch": "2.14.1+cu130",
+  "transformers": "5.27.1",
+  "output_dir": "/home/seanbailey/pixel-runs/group-size/pb-pixel-g3"
+}

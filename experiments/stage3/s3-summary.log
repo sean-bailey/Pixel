@@ -46,3 +46,5 @@
 [s3] 2026-12-31T19:57:01-05:00 START pb-pixel-g3 arm=pixel G=3 inter=8097 steps=12000 eval_every=2000 warmup=600 batch=2 accum=4
 [s3] 2027-01-01T02:58:48-05:00 END pb-pixel-g3 rc=0
 [s3] 2027-01-01T02:58:48-05:00 START pb-pixel-g4 arm=pixel G=4 inter=8086 steps=12000 eval_every=2000 warmup=600 batch=2 accum=4
+[s3] 2027-01-01T07:10:12-05:00 END pb-pixel-g4 rc=0
+[s3] 2027-01-01T07:10:12-05:00 START pb-byte arm=byte G=1 inter=8113 steps=12000 eval_every=2000 warmup=600 batch=2 accum=4

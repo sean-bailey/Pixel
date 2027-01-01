@@ -1,5 +1,5 @@
 {
-  "generated": "2027-01-01T07:59:37.051110+00:00",
+  "generated": "2027-01-01T12:10:59.518281+00:00",
   "gate_a": {
     "fineweb_bpb": {
       "3": 2.633670991455542,
@@ -193,6 +193,28 @@
       "pin_deviation": 0.0,
       "started": "2026-12-31T19:57:01-05:00",
       "rc": 0
+    },
+    "pb-pixel-g4": {
+      "phase": "B",
+      "run": "pb-pixel-g4",
+      "arm": "pixel",
+      "G": 4,
+      "seed": 42,
+      "steps": 12000,
+      "params": 999961600,
+      "bpb_fw": 2.3064925170840294,
+      "bpb_c4": null,
+      "suffix": 0.0,
+      "s_per_step": 1.253710943461833,
+      "peak_mem_gib": 6.0707197189331055,
+      "bytes_per_second": 19602.604673880454,
+      "intermediate": 8086,
+      "vocab": 32000,
+      "elapsed_seconds": 15044.531321541996,
+      "pin_ok": true,
+      "pin_deviation": 0.0,
+      "started": "2027-01-01T02:58:48-05:00",
+      "rc": 0
     }
   },
   "trajectories": {
@@ -226,6 +248,38 @@
         "step": 12000,
         "bpb": 2.070556776141296,
         "scored_bytes": 392448
+      }
+    ],
+    "pb-pixel-g4": [
+      {
+        "step": 2000,
+        "bpb": 2.968460343690692,
+        "scored_bytes": 392192
+      },
+      {
+        "step": 4000,
+        "bpb": 2.6403439728247338,
+        "scored_bytes": 392192
+      },
+      {
+        "step": 6000,
+        "bpb": 2.48113635450175,
+        "scored_bytes": 392192
+      },
+      {
+        "step": 8000,
+        "bpb": 2.3604283961888655,
+        "scored_bytes": 392192
+      },
+      {
+        "step": 10000,
+        "bpb": 2.3176585211650713,
+        "scored_bytes": 392192
+      },
+      {
+        "step": 12000,
+        "bpb": 2.3152373816529717,
+        "scored_bytes": 392192
       }
     ]
   }

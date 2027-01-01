@@ -1,6 +1,6 @@
 # Stage 3 Report — Group-Size Generalization: Does Pixel's Patch Granularity Matter?
 
-**Status: DRAFT — Phase A complete; Phase B arms in flight (ETA Jan 2). Sections marked PENDING fill as runs land.**
+**Status: DRAFT — Phase A complete; Phase B 2/4 arms landed (pixel-G3, pixel-G4). pb-byte in flight (~5%, ETA Jan 2 04:27 EST), pb-bpe queued. Pixel-internal catch-up verdict is FINAL (§5.1); pixel-vs-baseline verdict completes when byte/BPE land (§5.2).**
 **Plan of record:** `group_size_project_plan.md` (§6 reporting spec, §9 results log).
 **Question (Aris Lazaridis's critique):** Pixel's fixed RGB patch (G=3) was tuned for images. Does a different patch granularity (G ∈ {4, 6, 8, 12}) close Pixel's held-out loss gap to byte/BPE baselines on text — and does Pixel catch up with more training steps?
 
@@ -47,30 +47,49 @@ Plot: `experiments/stage3/phaseA_bpb.png`. Raw JSONs: `experiments/stage3/<arm>/
 - **Phase C (8B confirmation) skipped** per the gate rule. The 8B pin table (plan §9.2) is recorded but moot.
 - **Phase B runs unconditionally** with arms pixel-G3, pixel-G4 (winner by tie-break rule), byte, BPE.
 
-## 4. Phase B results — PENDING
+## 4. Phase B results (2/4 landed)
 
-| arm | steps | FineWeb bpb (final) | s/step | started | rc |
-|---|---|---|---|---|---|
-| pb-pixel-g3 | 12,000 | PENDING (ETA ~Jan 1 02:56 EST) | PENDING | Dec 31 19:57 | — |
-| pb-pixel-g4 | 12,000 | PENDING | PENDING | queued | — |
-| pb-byte | 12,000 | PENDING | PENDING | queued | — |
-| pb-bpe | 12,000 | PENDING | PENDING | queued | — |
+| arm | steps | FineWeb bpb (final) | suffix | s/step | peak GiB | started | rc |
+|---|---|---|---|---|---|---|---|
+| pb-pixel-g3 | 12,000 | **2.062** | 0.00% | 2.10 | 6.16 | Dec 31 19:57 | 0 |
+| pb-pixel-g4 | 12,000 | 2.306 | 0.00% | 1.25 | 6.07 | Jan 1 02:58 | 0 |
+| pb-byte | 12,000 | in flight (~5%, ETA Jan 2 04:27) | — | — | — | Jan 1 07:10 | — |
+| pb-bpe | 12,000 | queued | — | — | — | — | — |
 
 Trajectory checkpoints every 2,000 steps per arm (`trajectory.jsonl`); overlay plot `trajectory_phaseB.png` rendered by `experiments/stage3_report.py`.
 
-## 5. Catch-up analysis — PENDING
+## 5. Catch-up analysis
 
 Verdict criteria (plan §5, recorded not pre-judged):
 - *Catch-up confirmed* if pixel's gap to the best baseline shrinks monotonically across the trajectory or crosses at any recorded point.
 - *Gap holds* if roughly constant. *Gap widens* if it grows.
 - Report the crossing point or "no crossing within 12,000 steps" honestly.
 
-[PENDING — fills from trajectory_phaseB.png + trajectory.jsonl once all 4 arms land.]
+### 5.1 Pixel-internal: does G=4 catch G=3? (FINAL — both arms landed)
+
+Held-out trajectory subset (256 windows, byte-normalized; scored_bytes constant per arm — 392,448 for G3, 392,192 for G4):
+
+| step | pixel-G3 bpb | pixel-G4 bpb | gap (G4−G3) |
+|---|---|---|---|
+| 2,000 | 2.715 | 2.968 | 0.254 |
+| 4,000 | 2.409 | 2.640 | 0.232 |
+| 6,000 | 2.242 | 2.481 | 0.239 |
+| 8,000 | 2.121 | 2.360 | 0.240 |
+| 10,000 | 2.073 | 2.318 | 0.245 |
+| 12,000 | 2.071 | 2.315 | 0.245 |
+
+Full-val final (629 windows): G3 **2.062**, G4 **2.306** → gap **0.245**.
+
+**Verdict: gap holds — no catch-up.** G4 opens ~0.25 bpb behind G3 at 2k and the gap stays flat (0.232–0.254) across the entire 12,000-step budget — 6× the Phase A horizon. Per-2k descent rates are nearly identical (G3 −0.306/−0.166/−0.122/−0.048/−0.002 vs G4 −0.328/−0.159/−0.121/−0.043/−0.002); G4 simply starts higher and holds. Both arms converge on the eval subset by 12k (last delta −0.002). **The Phase-A group-size ordering survives 6× more training: G=3 > G=4 at every recorded point.** The "different granularity catches up with budget" hypothesis is refuted at 1B.
+
+### 5.2 Pixel vs baselines (byte / BPE) — PENDING
+
+The catch-up question that matters for Aris's critique #2 is pixel's gap to the *best baseline* (byte at 2k: 1.620). pb-byte and pb-bpe trajectories land Jan 2; the gap-shape verdict (holds / widens / crosses) completes then. Overlay plot: `trajectory_phaseB.png` (currently g3+g4; byte/bpe lines append on landing).
 
 ## 6. Answers to Aris's critiques — PENDING (structure pre-committed)
 
 1. **"G=3 is an image artifact; text wants a different granularity."** Phase A answer: at steps-matched 1B, every G≠3 is worse; degradation is monotonic. G=3 stands (Gate A). Phase B tests whether the *ordering* survives 6× more steps.
-2. **"Pixel was undertrained; it catches up with budget."** Phase B is the direct test: 12,000-step trajectories, gap-shape verdict per §5. Epoch accounting (~0.31 epochs) recorded honestly — this is a sub-epoch regime for all arms.
+2. **"Pixel was undertrained; it catches up with budget."** Phase B is the direct test. Pixel-internal result (§5.1, FINAL): G4 does *not* catch G3 — the gap is flat at ~0.245 bpb across 12,000 steps (6× the Phase A budget), so the granularity ordering is not a training-budget artifact. The pixel-vs-byte/BPE gap-shape verdict (§5.2) completes when pb-byte/pb-bpe land (Jan 2). Epoch accounting (~0.31 epochs) recorded honestly — this is a sub-epoch regime for all arms.
 3. **"Budget/speed comparison is unfair."** Addressed by the secondary-metrics table (§2): s/step, bytes/s, peak memory measured, not estimated. Pixel-G12 is the throughput champion (33,725 B/s, 2.9× byte) at the cost of 1.843 bpb.
 
 ## 7. Honest accounting
@@ -88,4 +107,4 @@ Verdict criteria (plan §5, recorded not pre-judged):
 - Harness: `experiments/scale_parity.py` (G-generalized; `--group-size`, `--eval_every`, trajectory callback). Tests green on Mac and Spark.
 
 ---
-*Draft authored while Phase B compute runs. Final version commits after all 4 Phase B arms land and the §5 catch-up verdict is written.*
+*Draft authored while Phase B compute runs. §5.1 (pixel-internal catch-up) is FINAL from the landed g3/g4 arms; §5.2 (pixel-vs-baseline) and the §4 byte/BPE rows complete when pb-byte/pb-bpe land (ETA Jan 2). Final commit after all 4 arms land.*

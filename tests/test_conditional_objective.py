@@ -15,16 +15,22 @@ def model():
                                      max_position_embeddings=8))
     # Make choosing a wrong position/channel decisively change log probabilities.
     with torch.no_grad():
-        m.condition_r.weight.normal_()
-        m.condition_g.weight.normal_()
+        m.condition_1.weight.normal_()
+        m.condition_2.weight.normal_()
     return m.eval()
 
 
 def manual_logits(model, prefix, r, g):
+    """Chain-rule reference for G=3: channel c conditions on channel c-1.
+
+    ``condition_1`` is the post-first-channel embedding (the old ``condition_r``)
+    and ``condition_2`` the post-second-channel one (the old ``condition_g``);
+    ``_condition(channel)`` is the documented accessor for both.
+    """
     h = model._hidden(prefix)[:, -1]
-    rg = h + model.condition_r(r)
+    rg = h + model._condition(0)(r)
     return torch.stack((model.channel_heads[0](h), model.channel_heads[1](rg),
-                        model.channel_heads[2](rg + model.condition_g(g))), dim=1)
+                        model.channel_heads[2](rg + model._condition(1)(g))), dim=1)
 
 
 def test_arbitrary_observed_labels_match_sequential_conditionals(model):
@@ -123,12 +129,14 @@ def test_generation_completes_partial_triplet_and_preserves_prompt_bytes(model):
 
 
 def test_modern_model_keeps_conditional_embeddings_without_positions(model):
-    """Phase 1 refactor: conditional R->G->B machinery is unchanged, but the
-    learned position embedding is gone (RoPE replaced it)."""
+    """Phase 1 refactor: conditional channel machinery is unchanged, but the
+    learned position embedding is gone (RoPE replaced it). The G-channel model
+    registers ``condition_1 … condition_{G-1}``; for G=3 these are the two
+    conditional embeddings the factorization needs."""
     assert not hasattr(model, "position")
-    assert model.condition_r.weight.shape == (256, model.config.hidden_size)
-    assert model.condition_g.weight.shape == (256, model.config.hidden_size)
-    assert model.condition_r.weight.requires_grad and model.condition_g.weight.requires_grad
+    assert model.condition_1.weight.shape == (256, model.config.hidden_size)
+    assert model.condition_2.weight.shape == (256, model.config.hidden_size)
+    assert model.condition_1.weight.requires_grad and model.condition_2.weight.requires_grad
 
 
 def test_gradient_checkpointing_preserves_loss_and_gradients(model):

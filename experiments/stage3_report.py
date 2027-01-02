@@ -15,10 +15,23 @@ Grounded contracts (verified against the harness writer, experiments/scale_parit
   gate_a.json                      Gate A verdict (winning_g, gate_a_pass, phase_c)
   s3-summary.log                   "[s3] <ISO> START <tag> ..." / "END <tag> rc=N"
 
-Run tags (launch_s3_full.sh):
-  Phase A: pixel-g3 pixel-g4 pixel-g6 pixel-g8 pixel-g12 byte bpe
-  Phase B: pb-pixel-g3 pb-pixel-g{4,6,8,12} pb-byte pb-bpe
+Run tags (launch_s3_full.sh / launch_s3_merged.sh):
+  Phase A (superseded first pass, 2,000 steps):
+    pixel-g3 pixel-g4 pixel-g6 pixel-g8 pixel-g12 byte bpe
+  Phase B (superseded first pass, 12,000 steps):
+    pb-pixel-g3 pb-pixel-g{4,6,8,12} pb-byte pb-bpe
+  Phase E1 (merged 1-epoch sweep, 38,744 steps — reuses the Phase A tags):
+    pixel-g3 pixel-g4 pixel-g6 pixel-g8 pixel-g12 byte bpe
   Phase C (operator-triggered): pc-* tags, if launched
+
+The merged sweep renders into a FRESH output dir so the first-pass staged
+artifacts stay intact as an audit trail:
+  python experiments/stage3_report.py all --out experiments/stage3_e1
+
+trajectory.jsonl is an append-only audit trail (never truncated by the
+harness), so a restarted arm carries stale records from killed attempts
+prepended to the current run's curve. render() dedupes by keeping the LAST
+record per step (see dedupe_trajectory) — files are never truncated mid-run.
 
 Usage:
   python experiments/stage3_report.py collect          # scp artifacts from Spark
@@ -46,6 +59,10 @@ PHASE_A_TAGS = ["pixel-g3", "pixel-g4", "pixel-g6", "pixel-g8",
                 "pixel-g12", "byte", "bpe"]
 PHASE_B_TAGS = ["pb-pixel-g3", "pb-pixel-g4", "pb-pixel-g6", "pb-pixel-g8",
                 "pb-pixel-g12", "pb-byte", "pb-bpe"]
+# Merged 1-epoch sweep: 1 epoch = ceil(309,951 train windows / 8 windows
+# per step) = 38,744 steps. The sweep reuses the Phase A tags, so rows are
+# labelled 'E1' by step count, not by tag prefix.
+MERGED_SWEEP_STEPS = 38744
 # Per-arm files worth pulling (checkpoints deliberately excluded).
 ARM_FILES = ["scale_parity_results.json", "trajectory.jsonl",
              "scale_parity_samples.json"]
@@ -113,12 +130,30 @@ def parse_summary_log(path: Path) -> dict:
     return events
 
 
-def phase_of(tag: str) -> str:
+def phase_of(tag: str, steps: int | None = None) -> str:
     if tag.startswith("pb-"):
         return "B"
     if tag.startswith("pc-"):
         return "C"
+    if steps == MERGED_SWEEP_STEPS:
+        return "E1"  # merged 1-epoch sweep (reuses Phase A tags)
     return "A"
+
+
+def dedupe_trajectory(points: list[dict]) -> list[dict]:
+    """Keep the LAST record per step; return points sorted by step.
+
+    trajectory.jsonl is an append-only audit trail (the harness never
+    truncates it), so a restarted arm carries stale records from killed
+    attempts prepended to the current run's curve. Every run restarts from
+    step 0 with strictly increasing steps, and the final successful run
+    reaches the furthest step, so the last record at any step always belongs
+    to the final run. Dedupe at read time; never truncate the file mid-run.
+    """
+    last: dict[int, dict] = {}
+    for point in points:
+        last[int(point["step"])] = point
+    return [last[step] for step in sorted(last)]
 
 
 def fmt_started(iso: str | None, fallback_mtime: datetime) -> str:
@@ -138,7 +173,7 @@ def build_row(tag: str, report: dict, events: dict) -> dict:
     pin = report.get("param_pin") or {}
     event = events.get(tag, {})
     row = {
-        "phase": phase_of(tag),
+        "phase": phase_of(tag, report.get("steps")),
         "run": tag,
         "arm": report.get("arm", "?"),
         "G": report.get("group_size", "?"),
@@ -200,9 +235,10 @@ def render(out: Path) -> None:
         rows.append(row)
         traj = tag_dir / "trajectory.jsonl"
         if traj.exists():
-            trajectories[tag_dir.name] = [
-                json.loads(line) for line in traj.read_text().splitlines()
-                if line.strip()]
+            points = [json.loads(line)
+                      for line in traj.read_text().splitlines()
+                      if line.strip()]
+            trajectories[tag_dir.name] = dedupe_trajectory(points)
     gate_a = None
     gate_path = out / "gate_a.json"
     if gate_path.exists():
@@ -248,38 +284,46 @@ def render(out: Path) -> None:
         print("matplotlib unavailable — plots skipped", file=sys.stderr)
         return
 
-    # Phase A bar chart: FineWeb bpb per arm
-    phase_a = [r for r in rows if r["phase"] == "A" and r["bpb_fw"] is not None]
-    if phase_a:
+    # Bar chart: FineWeb bpb per arm (group-size sweep). Includes 'E1' rows
+    # (merged 1-epoch sweep) alongside any first-pass rows; title reflects
+    # the actual step count present in the staged results.
+    bar_rows = [r for r in rows
+                if r["phase"] in ("A", "E1") and r["bpb_fw"] is not None]
+    if bar_rows:
+        max_steps = max((r["steps"] for r in bar_rows
+                         if isinstance(r["steps"], int)), default="?")
+        phases = sorted({r["phase"] for r in bar_rows})
         fig, ax = plt.subplots(figsize=(9, 4.5))
-        labels = [r["run"] for r in phase_a]
-        values = [r["bpb_fw"] for r in phase_a]
+        labels = [r["run"] for r in bar_rows]
+        values = [r["bpb_fw"] for r in bar_rows]
         colors = ["#d62728" if r["run"] == "pixel-g3" else "#1f77b4"
-                  for r in phase_a]
+                  for r in bar_rows]
         bars = ax.bar(labels, values, color=colors)
         ax.bar_label(bars, fmt="%.3f", padding=2)
         ax.set_ylabel("held-out bits/byte (FineWeb)")
-        ax.set_title("Stage-3 Phase A — group-size sweep @ 1B, 2,000 steps "
-                     "(seed 42, steps-matched)")
+        ax.set_title(f"Stage-3 {'/'.join(phases)} — group-size sweep @ 1B, "
+                     f"{max_steps:,} steps (seed 42)")
         ax.grid(axis="y", alpha=0.3)
         fig.tight_layout()
         fig.savefig(out / "phaseA_bpb.png", dpi=150)
         plt.close(fig)
         print(f"wrote {out / 'phaseA_bpb.png'}")
 
-    # Phase B trajectory overlay: bpb vs step
-    traj_rows = {name: pts for name, pts in trajectories.items()
-                 if name.startswith("pb-") and pts}
+    # Trajectory overlay: bpb vs step for every arm with trajectories
+    # (merged sweep evaluates all arms every 2,000 steps; no pb-* filter).
+    traj_rows = {name: pts for name, pts in trajectories.items() if pts}
     if traj_rows:
         fig, ax = plt.subplots(figsize=(9, 5))
+        max_step = 0
         for name in sorted(traj_rows):
             pts = sorted(traj_rows[name], key=lambda p: p["step"])
+            max_step = max(max_step, int(pts[-1]["step"]))
             ax.plot([p["step"] for p in pts], [p["bpb"] for p in pts],
                     marker="o", label=name)
         ax.set_xlabel("step")
         ax.set_ylabel("held-out bits/byte (FineWeb)")
-        ax.set_title("Stage-3 Phase B — catch-up trajectories @ 1B, "
-                     "12,000 steps (eval every 2,000)")
+        ax.set_title(f"Stage-3 trajectories @ 1B — eval every 2,000 steps, "
+                     f"up to {max_step:,} steps")
         ax.grid(alpha=0.3)
         ax.legend()
         fig.tight_layout()

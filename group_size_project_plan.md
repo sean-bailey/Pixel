@@ -1,7 +1,9 @@
 # Group-Size & Budget Parity Plan (Stage 3)
 
-Status: EXECUTION — engineering complete (§4.1–4.6; tests green on Mac and Spark);
-Phase A chain running on Spark since 2026-12-31T10:56:27 EST (launch #2, see §9.1).
+Status: EXECUTION — restarted 2027-01-02T08:48 EST as a merged 1-epoch sweep
+(7 arms × 38,744 steps, C4 enabled; see §5 rev 2). The prior two-phase 0.31-epoch
+results are a superseded first pass (preserved in §9 phases A/B). Engineering
+complete (§4.1–4.6; Stage-3 tests green on Mac and Spark).
 Supersedes: nothing; `full_parity_project_plan.md` §1–§10 (Stage 1–2) stays as the
 historical record. This plan answers two critiques of the Stage-2 verdict raised by
 Aris Lazaridis and tests whether the pixel factorization has a better group size
@@ -134,6 +136,18 @@ Q1 asks whether the geometric effect beats the loss of linguistic alignment.
 
 ## 5. Experiment matrix
 
+> **Rev 2 (2027-01-02) — merged 1-epoch sweep (current design).** The two-phase
+> design below (Phase A 7×2,000 + Phase B 4×12,000 ≈ 0.31 epochs) was run once and
+> its results wiped from Spark; that first pass is preserved in the §9 log (phases
+> A/B) and `experiments/stage3/`. At 1 full epoch, Phase A and Phase B would re-run
+> the same four arms identically, so the study was merged: **all 7 arms × 1 full
+> epoch (38,744 steps = ceil(309,951 windows ÷ 8 per step)), seed 42, 1B, trajectory
+> eval every 2,000 steps on every arm, C4 secondary metric enabled (hard req).** One
+> sweep answers both critiques — Q1 group size (final FineWeb bpb per G at 1 epoch,
+> Gate A / pick_winner post-hoc) and Q2 budget (catch-up trajectories for all 7 arms).
+> Estimated ~6.1 days on Spark; new §9 rows are tagged phase 'E1'. The Phase A/B/C
+> text below is retained as the superseded first-pass design.
+
 ### Phase A — group-size sweep (steps-matched, 1B)
 7 runs × 2,000 steps, seed 42: pixel-G3, pixel-G4, pixel-G6, pixel-G8, pixel-G12,
 byte, bpe-32k. Each sees 49.15 MB. Record: held-out bpb (FineWeb + C4), suffix,
@@ -195,6 +209,10 @@ compared against the recorded Stage-2 8B G3 number (2.604 bpb). ~4–5 h per run
   cybersecurity hypothesis from the Stage-2 debrief); orthogonal to G.
 
 ## 9. Results log (filled as runs land)
+
+> Phase A/B rows are the superseded 0.31-epoch first pass (kept for the record).
+> Phase 'E1' rows are the current merged 1-epoch sweep (38,744 steps/arm, C4
+> enabled), recorded by the monitor as arms land.
 
 | phase | run | arm | G | seed | steps | params | bpb FW | bpb C4 | suffix | s/step | started | rc |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
